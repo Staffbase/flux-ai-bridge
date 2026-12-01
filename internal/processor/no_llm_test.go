@@ -175,27 +175,74 @@ func TestBuildKstatusBody_FailedOnly_FiltersTable(t *testing.T) {
 	}
 }
 
-// A row kept from the previous poll (Stale) is shown even in failedOnly mode
-// when it reads Current, with a note that the last poll didn't read it. The
-// note also changes the body, which keys re-evaluations: one that differs only
-// in stale rows must not count as unchanged and keep the old analysis.
-func TestBuildKstatusBody_StaleRowShownWithNote(t *testing.T) {
+// A row kept from the previous poll (Stale) that read Current there isn't
+// listed in failedOnly mode: it is counted in one line below the table. The
+// count changes the body, which keys re-evaluations: one that differs only in
+// stale rows must not count as unchanged and keep the old analysis.
+func TestBuildKstatusBody_StaleCurrentRowsCounted(t *testing.T) {
 	fresh := []readiness.ResourceStatus{
 		{Kind: "StatefulSet", Namespace: "test", Name: "db", Status: "InProgress", Message: "Ready: 2/3"},
 		{Kind: "Service", Namespace: "test", Name: "api", Status: "Current", Message: "ok"},
+		{Kind: "Service", Namespace: "test", Name: "web", Status: "Current", Message: "ok"},
 	}
 	stale := append([]readiness.ResourceStatus(nil), fresh...)
 	stale[1].Stale = true
+	stale[2].Stale = true
 	freshBody := buildKstatusBody(fresh, nil, false, false, false, true /* failedOnly */, "", "", "", nil, "")
 	staleBody := buildKstatusBody(stale, nil, false, false, false, true /* failedOnly */, "", "", "", nil, "")
-	if strings.Contains(freshBody, "| test | Service | api |") {
-		t.Errorf("fresh Current row must stay filtered out in failedOnly mode: %q", freshBody)
+	for _, name := range []string{"| test | Service | api |", "| test | Service | web |"} {
+		if strings.Contains(staleBody, name) {
+			t.Errorf("stale Current row %s must not be listed in failedOnly mode: %q", name, staleBody)
+		}
 	}
-	if !strings.Contains(staleBody, "| test | Service | api | ✅ Current | "+staleRowNote+"ok |") {
-		t.Errorf("stale row must be shown with the note: %q", staleBody)
+	if !strings.Contains(staleBody, "| test | StatefulSet | db | ⏳ InProgress |") {
+		t.Errorf("the InProgress row must stay listed: %q", staleBody)
+	}
+	// The blank line ends the table, or GitHub renders the note as a row.
+	if !strings.Contains(staleBody, " |\n\n2 more resource(s) weren't read in the last poll (it timed out); they read `Current` in the poll before.\n") {
+		t.Errorf("stale Current rows must be counted below the table: %q", staleBody)
 	}
 	if freshBody == staleBody {
 		t.Error("a fresh-to-stale change must change the body")
+	}
+
+	// The full table (failedOnly off) still lists every stale row with its note.
+	full := buildKstatusBody(stale, nil, false, false, false, false, "", "", "", nil, "")
+	if !strings.Contains(full, "| test | Service | api | ✅ Current | "+staleRowNote+"ok |") {
+		t.Errorf("the full table must list the stale row with its note: %q", full)
+	}
+}
+
+// A stale row that wasn't Current in the previous poll is a problem either
+// way: it stays listed, with the note.
+func TestBuildKstatusBody_StaleNotCurrentRowListed(t *testing.T) {
+	statuses := []readiness.ResourceStatus{
+		{Kind: "Deployment", Namespace: "test", Name: "api", Status: "InProgress", Message: "Ready: 0/1", Stale: true},
+		{Kind: "Service", Namespace: "test", Name: "web", Status: "Current", Message: "ok"},
+	}
+	got := buildKstatusBody(statuses, nil, false, false, false, true /* failedOnly */, "", "", "", nil, "")
+	if !strings.Contains(got, "| test | Deployment | api | ⏳ InProgress | "+staleRowNote+"Ready: 0/1 |") {
+		t.Errorf("stale non-Current row must be listed with the note: %q", got)
+	}
+	if strings.Contains(got, "weren't read in the last poll") {
+		t.Errorf("no stale Current row, no count line: %q", got)
+	}
+}
+
+// When the only rows not confirmed are stale Current ones, the section is
+// just the count line: no empty table, and no "all Current" row either.
+func TestBuildKstatusBody_OnlyStaleCurrentRows(t *testing.T) {
+	statuses := []readiness.ResourceStatus{
+		{Kind: "Deployment", Namespace: "test", Name: "api", Status: "Current", Message: "ready"},
+		{Kind: "Service", Namespace: "test", Name: "web", Status: "Current", Message: "ok", Stale: true},
+	}
+	got := buildKstatusBody(statuses, nil, false, false, false, true /* failedOnly */, "apps", "", "", nil, "")
+	want := "## Resource Status\n1 resource(s) weren't read in the last poll (it timed out); they read `Current` in the poll before.\n"
+	if !strings.Contains(got, want) {
+		t.Errorf("want only the count line, got: %q", got)
+	}
+	if strings.Contains(got, "| Namespace | Kind |") || strings.Contains(got, "| apps | 2 |") {
+		t.Errorf("no table and no all-Current row expected: %q", got)
 	}
 }
 

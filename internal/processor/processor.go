@@ -4195,6 +4195,8 @@ func rolloutInProgress(outcome bridgegithub.Outcome, statuses, podStatuses []rea
 //   - when something is non-`Current`, only the failing rows are tabled —
 //     same detailed columns as the full table (each row carries its own
 //     Namespace column, so no separate `Namespace`-kind rows are kept);
+//     resource rows kept from the previous poll that read `Current` there are
+//     counted in one line below the table instead of listed;
 //   - when everything is `Current`, the per-resource/per-pod rows collapse to
 //     a single compact "all Current" summary row per section, keeping the
 //     table format rather than dropping to prose.
@@ -4209,20 +4211,31 @@ func renderStatusTables(statuses, podStatuses []readiness.ResourceStatus, podsSc
 		writeCurrentSummaryRow(&b, "Resources", scope, len(statuses))
 	} else {
 		shown := statuses
+		staleCurrent := 0
 		if failedOnly {
 			// Show only the non-Current (failing/in-progress) rows. The
 			// namespace of each is already in the row's Namespace column, so we
 			// don't keep a separate `Namespace`-kind row for context — it'd be
 			// redundant (and with whole-inventory reporting would add one row
-			// per managed namespace).
+			// per managed namespace). Rows kept from the previous poll that
+			// read Current there are counted in one line instead: a poll cut
+			// short early would otherwise list nearly the whole inventory.
 			shown = shown[:0:0]
 			for _, r := range statuses {
-				if r.Status != "Current" || r.Stale {
+				switch {
+				case r.Status != "Current":
 					shown = append(shown, r)
+				case r.Stale:
+					staleCurrent++
 				}
 			}
 		}
-		writeResourceRows(&b, shown)
+		if len(shown) > 0 {
+			writeResourceRows(&b, shown)
+		}
+		if staleCurrent > 0 {
+			writeStaleCurrentNote(&b, staleCurrent, len(shown) > 0)
+		}
 	}
 
 	// "Workload Status" rather than "Pod Status" because each pod is labeled
@@ -4252,6 +4265,20 @@ func renderStatusTables(statuses, podStatuses []readiness.ResourceStatus, podsSc
 		writePodRows(&b, shown)
 	}
 	return b.String()
+}
+
+// writeStaleCurrentNote counts, below the failed-only Resource Status table,
+// the rows the last poll didn't read and that read Current in the poll before.
+// The count is part of the comment body, so a re-evaluation that differs only
+// in stale rows still changes it. The blank line ends the table: GitHub
+// renders a line right after a table as another row.
+func writeStaleCurrentNote(b *strings.Builder, count int, afterTable bool) {
+	more := ""
+	if afterTable {
+		more = "more "
+		b.WriteString("\n")
+	}
+	fmt.Fprintf(b, "%d %sresource(s) weren't read in the last poll (it timed out); they read `Current` in the poll before.\n", count, more)
 }
 
 // writeCurrentSummaryRow emits a compact one-row "all Current" table for the
