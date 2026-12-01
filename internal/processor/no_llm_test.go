@@ -213,6 +213,33 @@ func TestBuildKstatusBody_StaleCurrentRowsCounted(t *testing.T) {
 	}
 }
 
+// The failed-only table only counts stale Current rows, so the stability key
+// carries which resources are stale: the same count of different resources
+// must change it, while row order must not.
+func TestStaleRowsKey(t *testing.T) {
+	row := func(name string, stale bool) readiness.ResourceStatus {
+		return readiness.ResourceStatus{Kind: "Service", Namespace: "test", Name: name, Status: "Current", Stale: stale}
+	}
+	a := []readiness.ResourceStatus{row("api", true), row("web", false), row("db", true)}
+	b := []readiness.ResourceStatus{row("api", false), row("web", true), row("db", true)}
+	reordered := []readiness.ResourceStatus{row("db", true), row("web", false), row("api", true)}
+	failedOnly := func(st []readiness.ResourceStatus) string {
+		return buildKstatusBody(st, nil, false, false, false, true, "", "", "", nil, "")
+	}
+	if failedOnly(a) != failedOnly(b) {
+		t.Fatal("precondition: the same stale count renders the same failed-only body")
+	}
+	if staleRowsKey(a) == staleRowsKey(b) {
+		t.Errorf("different stale resources must give different keys: %q", staleRowsKey(a))
+	}
+	if staleRowsKey(a) != staleRowsKey(reordered) {
+		t.Errorf("row order must not change the key: %q vs %q", staleRowsKey(a), staleRowsKey(reordered))
+	}
+	if got := staleRowsKey([]readiness.ResourceStatus{row("api", false)}); got != "" {
+		t.Errorf("no stale row, no key part: %q", got)
+	}
+}
+
 // A stale row that wasn't Current in the previous poll is a problem either
 // way: it stays listed, with the note.
 func TestBuildKstatusBody_StaleNotCurrentRowListed(t *testing.T) {

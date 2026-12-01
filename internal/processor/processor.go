@@ -832,7 +832,7 @@ func (p *Processor) Process(ctx context.Context, event eventv1.Event, sha string
 		// The quiet-window reason stays out of the key: runs with the same
 		// final state can end on different pod changes (or none), and that
 		// alone mustn't repost the comment or re-run the LLM.
-		stabilityKey = formatComment(kstatusBody(""), p.cfg.CommentIncludeFooter, retryNote)
+		stabilityKey = formatComment(kstatusBody(""), p.cfg.CommentIncludeFooter, retryNote) + staleRowsKey(resourceStatuses)
 		allCommentsCurrent := true
 		for _, pr := range toPost {
 			if p.commenter.CommentCurrent(ctx, owner, repo, event.InvolvedObject.Namespace, event.InvolvedObject.Name, pr.Number, stabilityKey) {
@@ -4265,6 +4265,25 @@ func renderStatusTables(statuses, podStatuses []readiness.ResourceStatus, podsSc
 		writePodRows(&b, shown)
 	}
 	return b.String()
+}
+
+// staleRowsKey lists, sorted, the resources whose row was kept from the
+// previous poll, for the comment's stability key. The failed-only table only
+// counts the stale Current ones, so without it a re-evaluation where other
+// resources went unread, in the same number, would keep a comment and an
+// analysis that name the old ones. Empty when nothing is stale.
+func staleRowsKey(statuses []readiness.ResourceStatus) string {
+	var ids []string
+	for _, r := range statuses {
+		if r.Stale {
+			ids = append(ids, r.Kind+"/"+r.Namespace+"/"+r.Name)
+		}
+	}
+	if len(ids) == 0 {
+		return ""
+	}
+	sort.Strings(ids)
+	return "\n<stale:" + strings.Join(ids, ",") + ">"
 }
 
 // writeStaleCurrentNote counts, below the failed-only Resource Status table,
