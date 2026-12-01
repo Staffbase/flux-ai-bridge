@@ -110,6 +110,43 @@ func baseOpenAIEnv() map[string]string {
 	return env
 }
 
+// TestLoad_DefaultsMatchHelmChart: with nothing set, these defaults are the
+// values the Helm chart sets, so an install without the chart behaves the
+// same. Explicit values, including the opt-outs, are kept.
+func TestLoad_DefaultsMatchHelmChart(t *testing.T) {
+	setEnv(t, mergeEnv(baseAppEnv(), map[string]string{"MCP_URL": "http://mcp"}))
+	cfg, err := config.Load()
+	if err != nil {
+		t.Fatalf("unexpected error: %v", err)
+	}
+	if cfg.LLMProvider != "none" {
+		t.Errorf("LLMProvider = %q, want none", cfg.LLMProvider)
+	}
+	if cfg.DedupePRReEvalTTL != 15*time.Minute {
+		t.Errorf("DedupePRReEvalTTL = %s, want 15m", cfg.DedupePRReEvalTTL)
+	}
+	if cfg.DedupePRReEvalMax != 4 {
+		t.Errorf("DedupePRReEvalMax = %d, want 4", cfg.DedupePRReEvalMax)
+	}
+	if !cfg.CommentFailedResourcesOnly {
+		t.Error("CommentFailedResourcesOnly = false, want true")
+	}
+
+	setEnv(t, mergeEnv(baseAppEnv(), map[string]string{
+		"MCP_URL":                       "http://mcp",
+		"DEDUPE_PR_REEVAL_TTL":          "0",
+		"DEDUPE_PR_REEVAL_MAX":          "0",
+		"COMMENT_FAILED_RESOURCES_ONLY": "false",
+	}))
+	cfg, err = config.Load()
+	if err != nil {
+		t.Fatalf("unexpected error: %v", err)
+	}
+	if cfg.DedupePRReEvalTTL != 0 || cfg.DedupePRReEvalMax != 0 || cfg.CommentFailedResourcesOnly {
+		t.Errorf("explicit opt-outs must be kept, got ttl=%s max=%d failedOnly=%v", cfg.DedupePRReEvalTTL, cfg.DedupePRReEvalMax, cfg.CommentFailedResourcesOnly)
+	}
+}
+
 func TestLoad_Claude_Defaults(t *testing.T) {
 	setEnv(t, baseClaudeEnv())
 	cfg, err := config.Load()
@@ -326,13 +363,6 @@ func TestLoad_Errors(t *testing.T) {
 				"LLM_PROVIDER": "claude", "ANTHROPIC_API_KEY": "key",
 			}),
 			wantErr: "MCP_URL is required",
-		},
-		{
-			name: "missing LLM_PROVIDER",
-			env: mergeEnv(baseAppEnv(), map[string]string{
-				"MCP_URL": "http://mcp",
-			}),
-			wantErr: "LLM_PROVIDER is required",
 		},
 		{
 			// No GitHub App env vars at all → bridge can't authenticate.
@@ -575,7 +605,7 @@ func TestLoad_PRReEvalTTLCoversOneAnalysis(t *testing.T) {
 		pollTimeout, ttl string
 		want             time.Duration
 	}{
-		{"", "", 0},                                      // unset: never re-evaluate
+		{"", "", 15 * time.Minute},                       // unset: the default
 		{"", "0", 0},                                     // explicit 0: never re-evaluate
 		{"", "4m59s", 5 * time.Minute},                   // default 3m poll + 2m slack = 5m
 		{"", "5m", 5 * time.Minute},                      // exactly one analysis

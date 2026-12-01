@@ -15,6 +15,7 @@
 package config
 
 import (
+	"cmp"
 	"fmt"
 	"log/slog"
 	"os"
@@ -65,14 +66,14 @@ type Config struct {
 	// `<!-- flux-ai-bridge:<ns>/<name> -->` HTML marker still scopes
 	// idempotency unchanged.
 	CommentIncludeFooter bool
-	// CommentFailedResourcesOnly compacts the `## Resource Status` table for
-	// large inventories: only non-`Current` rows are listed (each already shows
-	// its namespace in the Namespace column, so no separate `Namespace`-kind row
-	// is kept), and when everything is `Current` the table collapses to a
-	// one-line "all resources Current" summary. The overall ✅/⚠️/❌ marker and
-	// summary still reflect the FULL inventory — only the table rows are filtered.
-	// Default false (full table). Set via COMMENT_FAILED_RESOURCES_ONLY. The
-	// Workload Status (pod) table is unaffected.
+	// CommentFailedResourcesOnly compacts the `## Resource Status` and
+	// `## Workload Status` tables: only non-`Current` rows are listed (each
+	// already shows its namespace in the Namespace column, so no separate
+	// `Namespace`-kind row is kept), and a section where everything is
+	// `Current` collapses to a one-line summary. The overall ✅/⚠️/❌ marker and
+	// summary still reflect the FULL inventory — only the table rows are
+	// filtered. Default true, the Helm chart's value; false lists every row.
+	// Set via COMMENT_FAILED_RESOURCES_ONLY.
 	CommentFailedResourcesOnly bool
 	// KustomizationsInclude / KustomizationsExclude are glob lists
 	// (path.Match syntax) controlling which Kustomization names are
@@ -136,7 +137,10 @@ type Config struct {
 	CommentOnSuccess bool
 	LLMMaxTokens     int
 	LLMModel         string
-	LLMProvider      string
+	// LLMProvider is claude, openai-compatible or none (no LLM; the deterministic
+	// kstatus comment). Default none, the Helm chart's value. Set via
+	// LLM_PROVIDER.
+	LLMProvider string
 	// LLMSkipOnHealthy short-circuits the LLM call when the cluster is
 	// fully green: every inventory row reached `Current`, every pod (when
 	// included) reached `Current`, and the readiness poll settled cleanly.
@@ -170,8 +174,8 @@ type Config struct {
 	// state — catching runtime drift (e.g. a pod that starts crashlooping
 	// minutes after a green deploy) without a new commit. The comment layer
 	// is idempotent, so a re-eval that finds identical state touches nothing.
-	// Zero (default) disables re-evaluation: each PR-head is analysed exactly
-	// once. A positive value must cover one analysis (ProcessingTimeout), or a
+	// Default 15m, the Helm chart's value; zero disables re-evaluation, so
+	// each PR-head is analysed exactly once. A positive value must cover one analysis (ProcessingTimeout), or a
 	// slow failed analysis could release a newer analysis's mark; Load
 	// raises shorter values to that and logs a warning. Set via
 	// DEDUPE_PR_REEVAL_TTL (e.g. "30m").
@@ -197,8 +201,8 @@ type Config struct {
 	// windows, and a head re-fired after that gets one fresh analysis and a new
 	// budget; the in-memory backend ignores the ttl for these records and
 	// bounds them by LRU capacity instead, so there a spent budget persists
-	// until eviction or restart. Zero (default) = unlimited re-evals. Set via
-	// DEDUPE_PR_REEVAL_MAX (e.g. "8"). No effect when re-eval is disabled.
+	// until eviction or restart. Default 4, the Helm chart's value; zero =
+	// unlimited re-evals. Set via DEDUPE_PR_REEVAL_MAX (e.g. "8"). No effect when re-eval is disabled.
 	DedupePRReEvalMax int
 	// DedupePersistenceMaxTTL is the backstop expiry for Redis/Valkey records
 	// that would otherwise never expire: admission marks when re-eval is off,
@@ -341,7 +345,7 @@ func Load() (*Config, error) {
 	if err != nil {
 		return nil, err
 	}
-	prReEvalTTL, err := durationFromEnv("DEDUPE_PR_REEVAL_TTL", 0)
+	prReEvalTTL, err := durationFromEnv("DEDUPE_PR_REEVAL_TTL", 15*time.Minute)
 	if err != nil {
 		return nil, err
 	}
@@ -384,7 +388,7 @@ func Load() (*Config, error) {
 	if podQuietPeriod >= pollTimeout {
 		return nil, fmt.Errorf("READINESS_POD_QUIET_PERIOD (%s) must be shorter than READINESS_POLL_TIMEOUT (%s)", podQuietPeriod, pollTimeout)
 	}
-	prReEvalMax, err := intFromEnv("DEDUPE_PR_REEVAL_MAX", 0)
+	prReEvalMax, err := intFromEnv("DEDUPE_PR_REEVAL_MAX", 4)
 	if err != nil {
 		return nil, err
 	}
@@ -420,7 +424,7 @@ func Load() (*Config, error) {
 	cfg := &Config{
 		WebhookPort:                 port,
 		MCPURL:                      strings.TrimSpace(os.Getenv("MCP_URL")),
-		LLMProvider:                 strings.TrimSpace(os.Getenv("LLM_PROVIDER")),
+		LLMProvider:                 cmp.Or(strings.TrimSpace(os.Getenv("LLM_PROVIDER")), "none"),
 		AnthropicAPIKey:             strings.TrimSpace(os.Getenv("ANTHROPIC_API_KEY")),
 		AnthropicBaseURL:            strings.TrimSpace(os.Getenv("ANTHROPIC_BASE_URL")),
 		OpenAIAPIKey:                strings.TrimSpace(os.Getenv("OPENAI_API_KEY")),
@@ -434,7 +438,7 @@ func Load() (*Config, error) {
 		GitHubKeepCommentHistory:    boolEnv("GITHUB_KEEP_COMMENT_HISTORY", false),
 		CommentIncludeSummary:       boolEnv("COMMENT_INCLUDE_SUMMARY", true),
 		CommentIncludeFooter:        boolEnv("COMMENT_INCLUDE_FOOTER", true),
-		CommentFailedResourcesOnly:  boolEnv("COMMENT_FAILED_RESOURCES_ONLY", false),
+		CommentFailedResourcesOnly:  boolEnv("COMMENT_FAILED_RESOURCES_ONLY", true),
 		FailureFetchLogs:            boolEnv("FAILURE_FETCH_LOGS", true),
 		FailureFetchEvents:          boolEnv("FAILURE_FETCH_EVENTS", true),
 		FailureFetchMetrics:         boolEnv("FAILURE_FETCH_METRICS", false),
@@ -485,9 +489,6 @@ func Load() (*Config, error) {
 
 	if cfg.MCPURL == "" {
 		return nil, fmt.Errorf("MCP_URL is required")
-	}
-	if cfg.LLMProvider == "" {
-		return nil, fmt.Errorf("LLM_PROVIDER is required")
 	}
 	// GitHub auth is App-only. PAT support was removed; deployments must
 	// configure all three GITHUB_APP_* env vars (consumed directly by

@@ -142,15 +142,17 @@ spec:
             - name: DEDUPE_TTL
               value: {{ .Values.config.dedupe.ttl | quote }}
             {{- end }}
-            {{- if .Values.config.dedupe.reEval.ttl }}
+            {{- /* Rendered whenever set, also as an unquoted 0: "0" disables re-eval, whose bridge default is 15m. */}}
+            {{- if and (hasKey .Values.config.dedupe.reEval "ttl") (ne (toString .Values.config.dedupe.reEval.ttl) "") }}
             - name: DEDUPE_PR_REEVAL_TTL
-              value: {{ .Values.config.dedupe.reEval.ttl | quote }}
+              value: {{ .Values.config.dedupe.reEval.ttl | toString | quote }}
             {{- end }}
             {{- if eq (.Values.config.dedupe.reEval.failedOnly | toString) "false" }}
             - name: DEDUPE_REEVAL_FAILED_ONLY
               value: "false"
             {{- end }}
-            {{- if .Values.config.dedupe.reEval.maxRetries }}
+            {{- /* Rendered whenever set: 0 (unlimited) must reach the bridge, whose own default is 4. */}}
+            {{- if hasKey .Values.config.dedupe.reEval "maxRetries" }}
             - name: DEDUPE_PR_REEVAL_MAX
               value: {{ .Values.config.dedupe.reEval.maxRetries | quote }}
             {{- end }}
@@ -376,9 +378,10 @@ spec:
               value: "false"
             {{- end }}
             {{- end }}
-            {{- if $comments.failedResourcesOnly }}
+            {{- /* Rendered whenever set: false must reach the bridge, whose own default is true. */}}
+            {{- if hasKey $comments "failedResourcesOnly" }}
             - name: COMMENT_FAILED_RESOURCES_ONLY
-              value: "true"
+              value: {{ $comments.failedResourcesOnly | toString | quote }}
             {{- end }}
             {{- /*
             comments.onSuccess defaults true in the bridge. Only render the env
