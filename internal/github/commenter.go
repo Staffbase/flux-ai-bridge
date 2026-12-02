@@ -1369,7 +1369,7 @@ func (c *Commenter) CommentCurrent(ctx context.Context, owner, repo, kustomizati
 		return false
 	}
 	if c.commentDeleted(ctx, owner, repo, prNumber, lc.ID) {
-		c.dropRecordOf(ctx, cacheKey, lc.ID)
+		c.dropRecordOf(ctx, kustomizationNamespace, kustomizationName, cacheKey, lc.ID)
 		return false
 	}
 	return true
@@ -1391,9 +1391,20 @@ func (c *Commenter) commentDeleted(ctx context.Context, owner, repo string, prNu
 }
 
 // dropRecordOf drops the comment record so the next post lists the PR's
-// comments and posts a fresh one, but only while it still names id: without
-// the comment record lock, a swap may have recorded its new comment since.
-func (c *Commenter) dropRecordOf(ctx context.Context, cacheKey string, id int64) {
+// comments and posts a fresh one, but only while it still names id: a
+// delivery may have recorded a new comment since the lookup. It holds the
+// same locks as a delivery, so none can write a record between the check and
+// the delete. If the wait for the lock is cut short, it leaves the record
+// alone; the delivery then reposts through its own deleted-comment check.
+func (c *Commenter) dropRecordOf(ctx context.Context, namespace, name, cacheKey string, id int64) {
+	lock := c.lockForScope(namespace, name)
+	lock.Lock()
+	defer lock.Unlock()
+	ctx, unlock, err := c.lockCommentRecord(ctx, cacheKey)
+	if err != nil {
+		return
+	}
+	defer unlock()
 	cached, hit := c.cache.Get(ctx, cacheKey)
 	if !hit {
 		return
