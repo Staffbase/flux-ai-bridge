@@ -1194,22 +1194,22 @@ func (c *Commenter) PostOrUpdateCommentKeyed(ctx context.Context, owner, repo, k
 
 	// Fast path: skip-if-unchanged. We remember the comment we last delivered
 	// for this (PR, scope) AND the hash of its body. If the new body hashes
-	// identically, the comment on the PR is already correct — do nothing. No
-	// GitHub call, no notification, no churn. This is the steady-state path on
-	// a busy source branch where the Flux revision advances constantly but the
-	// rendered analysis is unchanged.
+	// identically and the comment still exists, the comment on the PR is
+	// already correct — do nothing. One GitHub read, no write, no
+	// notification, no churn. A comment deleted on the PR meanwhile is posted
+	// again by the swap below (its delete of the old ID tolerates the 404).
 	if cached, hit := c.cache.Get(ctx, cacheKey); hit {
 		metrics.FetchCacheHits.WithLabelValues("last_comment").Inc()
 		var lc lastComment
 		if err := json.Unmarshal(cached, &lc); err == nil && lc.ID != 0 {
-			if lc.Hash == hash {
+			if lc.Hash == hash && !c.commentDeleted(ctx, owner, repo, prNumber, lc.ID) {
 				slog.Default().Debug("PR comment unchanged; skipping repost",
 					"owner", owner, "repo", repo, "pr", prNumber,
 					"scope", kustomizationNamespace+"/"+kustomizationName)
 				return nil
 			}
-			// Body changed: post the FRESH comment FIRST, then delete the
-			// prior one by its cached ID. Create-before-delete closes the gap
+			// Body changed (or its comment was deleted): post the FRESH comment
+			// FIRST, then delete the prior one by its cached ID. Create-before-delete closes the gap
 			// where a crash or pod termination between the two calls (observed
 			// during a rolling deploy: the admission mark was already
 			// committed, so nothing re-posted until the next re-eval window)
@@ -1344,11 +1344,13 @@ func (c *Commenter) PostOrUpdateCommentKeyed(ctx context.Context, owner, repo, k
 
 // CommentCurrent reports whether the comment last delivered for (PR, scope)
 // was posted under the SAME stability key — i.e. the cluster state the
-// processor is about to describe is the one already on the PR. Cache-only
-// (zero GitHub calls): a miss (cold cache, never posted, evicted) reports
-// false and the caller proceeds with the full pipeline. The processor uses
-// this BEFORE the LLM call so an unchanged state skips the paid round-trip,
-// not just the repost.
+// processor is about to describe is the one already on the PR. A miss (cold
+// cache, never posted, evicted) reports false and the caller proceeds with
+// the full pipeline. A matching record costs one GitHub read per PR: the
+// comment may have been deleted on the PR since, and a record alone would
+// then keep the verdict label without its comment until the state changes.
+// The processor uses this BEFORE the LLM call so an unchanged state skips the
+// paid round-trip, not just the repost.
 func (c *Commenter) CommentCurrent(ctx context.Context, owner, repo, kustomizationNamespace, kustomizationName string, prNumber int, stabilityKey string) bool {
 	if c.keepHistory {
 		return false // history mode always appends; nothing is "current"
@@ -1363,7 +1365,58 @@ func (c *Commenter) CommentCurrent(ctx context.Context, owner, repo, kustomizati
 		return false
 	}
 	marker := c.markerFor(kustomizationNamespace, kustomizationName)
-	return lc.Hash == bodyHash(marker+"\n"+stabilityKey)
+	if lc.Hash != bodyHash(marker+"\n"+stabilityKey) {
+		return false
+	}
+	if c.commentDeleted(ctx, owner, repo, prNumber, lc.ID) {
+		c.dropRecordOf(ctx, kustomizationNamespace, kustomizationName, cacheKey, lc.ID)
+		return false
+	}
+	return true
+}
+
+// commentDeleted reports whether GitHub answers 404 for a recorded comment:
+// it was deleted on the PR (or the App lost access to the repository, which
+// the next post then reports). Any other failure counts as present, so a
+// GitHub hiccup doesn't re-run the analysis of an unchanged state.
+func (c *Commenter) commentDeleted(ctx context.Context, owner, repo string, prNumber int, id int64) bool {
+	_, resp, err := c.client.Issues.GetComment(ctx, owner, repo, id)
+	recordRateLimit(resp, err)
+	if err == nil || resp == nil || resp.StatusCode != http.StatusNotFound {
+		return false
+	}
+	slog.Default().Info("bridge PR comment was deleted on GitHub; it will be posted again",
+		"owner", owner, "repo", repo, "pr", prNumber, "comment_id", id)
+	return true
+}
+
+// dropRecordOf drops the comment record so the next post lists the PR's
+// comments and posts a fresh one, but only while it still names id: a
+// delivery may have recorded a new comment since the lookup. It holds the
+// same locks as a delivery, so none can write a record between the check and
+// the delete. If the wait for the lock is cut short, it leaves the record
+// alone; the delivery then reposts through its own deleted-comment check.
+func (c *Commenter) dropRecordOf(ctx context.Context, namespace, name, cacheKey string, id int64) {
+	lock := c.lockForScope(namespace, name)
+	lock.Lock()
+	defer lock.Unlock()
+	ctx, unlock, err := c.lockCommentRecord(ctx, cacheKey)
+	if err != nil {
+		return
+	}
+	defer unlock()
+	cached, hit := c.cache.Get(ctx, cacheKey)
+	if !hit {
+		return
+	}
+	var lc lastComment
+	if err := json.Unmarshal(cached, &lc); err != nil || lc.ID != id {
+		return
+	}
+	if err := c.cache.Delete(ctx, cacheKey); err != nil {
+		slog.Default().Warn("dropping the record of a deleted PR comment failed",
+			"comment_id", id, "error", err.Error())
+	}
 }
 
 // RemoveComment deletes the bridge's prior comment for a Kustomization scope.

@@ -81,7 +81,7 @@ When the bridge posts to a PR, it replaces its prior comment for that scope (whe
 The cache stores the comment ID the bridge created on its last post. On the next post the bridge:
 
 1. Looks up `last-comment:<owner>/<repo>/<pr>/<ns>/<name>` → comment ID + **stability hash** (the deterministic kstatus portion — LLM prose excluded, so re-worded-but-identical state is a full no-op).
-2. **Cache hit, unchanged key**: nothing happens — no API call at all.
+2. **Cache hit, unchanged key**: one `GET` of the cached comment ID per PR and Kustomization, no write. If the comment was deleted on the PR (`404`), it is posted again: `CommentCurrent` drops the entry, so the delivery takes step 4, and a delivery that finds the entry takes step 3. Any other error keeps the comment as it is.
 3. **Cache hit, changed key**: `POST` the fresh comment, then `DELETE` the cached ID. **Skips `ListComments` entirely**.
 4. **Cache miss**: full `ListComments + grep marker` — the newest marker comment's **embedded key marker** (`<!-- flux-ai-bridge-key:… -->`) is compared first, so a cold cache with unchanged state keeps the existing comment; otherwise `POST + DELETE` matches (and cache the new comment ID on the way out).
 
