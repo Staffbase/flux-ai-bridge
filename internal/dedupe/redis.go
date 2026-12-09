@@ -271,6 +271,21 @@ func (r *redisStore) hset(key, field, value string, ttl time.Duration) error {
 	return err
 }
 
+// hsetNX is hset that leaves a field already present as it is (HSETNX); the
+// expiry is renewed either way.
+func (r *redisStore) hsetNX(key, field, value string, ttl time.Duration) error {
+	ctx, cancel := r.ctx()
+	defer cancel()
+	rk := r.labelKeyOf(key)
+	pipe := r.client.Pipeline()
+	pipe.HSetNX(ctx, rk, field, value)
+	if ttl = r.bound(ttl); ttl > 0 {
+		pipe.Expire(ctx, rk, ttl)
+	}
+	_, err := pipe.Exec(ctx)
+	return err
+}
+
 // hsetKeepingExpiry writes a field of a label-state map and extends its expiry
 // to ttl, never shortening it: a key whose expiry is further out (set under
 // longer settings) keeps it, and one without an expiry stays without. A new

@@ -1596,7 +1596,7 @@ func TestResolveHeadEpochs_ReplacedVisitRelistsNothing(t *testing.T) {
 	cfg := &config.Config{GitHubRepo: "owner/repo", LLMProvider: "none", PRLabelEnabled: true}
 	proc := New(cfg, &fakeMCPClient{}, nil, nil, commenterMock, nil, cache, slog.Default())
 	_ = cache.SetPRHeadEpoch("owner", "repo", 42, "h2", "e2", 0)
-	cache.AddHeadScope("owner", "repo", 42, "h1", "default/web", 0)
+	_ = cache.AddHeadScope("owner", "repo", 42, "h1", "default/web", 0)
 	reads := 0
 	commenterMock.onLiveHead = func() {
 		reads++
@@ -1627,7 +1627,7 @@ func TestResolveHeadEpochs_UnreadableHeadScopesKeepTheVisitUnrecorded(t *testing
 	proc := New(cfg, &fakeMCPClient{}, nil, nil, commenterMock, nil, cache, slog.Default())
 	ctx := context.Background()
 	_ = cache.SetPRHeadEpoch("owner", "repo", 42, "h2", "e2", 0)
-	cache.AddHeadScope("owner", "repo", 42, "h1", "default/web", 0)
+	_ = cache.AddHeadScope("owner", "repo", 42, "h1", "default/web", 0)
 
 	commenterMock.prHeadSHA = "h1"
 	commenterMock.onLiveHead = func() { mr.SetError("LOADING") } // after the visit read

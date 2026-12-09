@@ -678,30 +678,52 @@ func TestPRHeadEpoch_ExpiryIsNeverShortened(t *testing.T) {
 }
 
 // A head's expected Kustomizations are kept per head, across visits, until
-// the head drops them; an unreadable set reports the backend error.
+// the head de-scopes or retires them. A backfill adds only what isn't there,
+// so it can't bring back a retired one, while a report can. An unreadable set
+// reports the backend error.
 func TestHeadScopes_KeptPerHeadUntilDropped(t *testing.T) {
 	r, mr := newRedis(t)
 	for name, c := range map[string]*dedupe.Cache{"memory": dedupe.NewNoExpiry(16), "redis": r} {
 		t.Run(name, func(t *testing.T) {
-			c.AddHeadScope("o", "r", 42, "H1", "ns/api", 0)
-			c.AddHeadScope("o", "r", 42, "h1", "ns/web", 0)
-			c.AddHeadScope("o", "r", 42, "h2", "ns/api", 0)
+			read := func(head string) ([]string, bool) {
+				t.Helper()
+				got, recorded, err := c.ReadHeadScopes("o", "r", 42, head)
+				if err != nil {
+					t.Fatalf("ReadHeadScopes(%s): %v", head, err)
+				}
+				slices.Sort(got)
+				return got, recorded
+			}
+			if _, recorded := read("h1"); recorded {
+				t.Fatal("a head never seen has a set")
+			}
+			_ = c.AddHeadScope("o", "r", 42, "H1", "ns/api", 0)
+			_ = c.AddHeadScope("o", "r", 42, "h1", "ns/web", 0)
+			_ = c.AddHeadScope("o", "r", 42, "h1", "ns/old", 0)
+			_ = c.AddHeadScope("o", "r", 42, "h2", "ns/api", 0)
 			c.PutScopeOutcome("o", "r", 42, "h1", "ns/other", "success", 0) // a visit's outcomes
 			if err := c.RemoveHeadScope("o", "r", 42, "h2", "ns/api"); err != nil {
 				t.Fatalf("RemoveHeadScope: %v", err)
 			}
-			got, err := c.ReadHeadScopes("o", "r", 42, "h1")
-			slices.Sort(got)
-			if err != nil || !slices.Equal(got, []string{"ns/api", "ns/web"}) {
-				t.Errorf("ReadHeadScopes(h1) = %v, %v; want [ns/api ns/web]", got, err)
+			if err := c.RetireHeadScope("o", "r", 42, "h1", "ns/old", 0); err != nil {
+				t.Fatalf("RetireHeadScope: %v", err)
 			}
-			if got, err := c.ReadHeadScopes("o", "r", 42, "h2"); err != nil || len(got) != 0 {
-				t.Errorf("ReadHeadScopes(h2) = %v, %v; want none", got, err)
+			_ = c.BackfillHeadScope("o", "r", 42, "h1", "ns/old", 0) // retired stays retired
+			_ = c.BackfillHeadScope("o", "r", 42, "h1", "ns/db", 0)
+			if got, _ := read("h1"); !slices.Equal(got, []string{"ns/api", "ns/db", "ns/web"}) {
+				t.Errorf("ReadHeadScopes(h1) = %v, want [ns/api ns/db ns/web]", got)
+			}
+			if got, recorded := read("h2"); len(got) != 0 || recorded {
+				t.Errorf("ReadHeadScopes(h2) = %v (recorded %v), want none", got, recorded)
+			}
+			_ = c.AddHeadScope("o", "r", 42, "h1", "ns/old", 0) // it reported after all
+			if got, _ := read("h1"); !slices.Contains(got, "ns/old") {
+				t.Errorf("a report didn't replace the retirement: %v", got)
 			}
 		})
 	}
 	mr.SetError("LOADING")
-	if _, err := r.ReadHeadScopes("o", "r", 42, "h1"); err == nil {
+	if _, _, err := r.ReadHeadScopes("o", "r", 42, "h1"); err == nil {
 		t.Error("ReadHeadScopes on an outage returned no error")
 	}
 }

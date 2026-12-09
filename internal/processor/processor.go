@@ -1131,12 +1131,15 @@ func (p *Processor) deliver(ctx context.Context, d prDelivery, prs []bridgegithu
 				keepMark[pr.Number] = true
 				continue
 			}
-			p.dedupe.RemovePRScope(owner, repo, pr.Number, scope)
 			// Deleted with this head, it doesn't report on a return either.
-			if err := p.dedupe.RemoveHeadScope(owner, repo, pr.Number, pr.HeadSHA, scope); err != nil {
-				p.logger.Warn("retired Kustomization stays in its head's set; a return to the head waits for it",
+			// Retired in the head's set first: not saved, the mark is
+			// released and a later event retries the whole retirement.
+			if err := p.dedupe.RetireHeadScope(owner, repo, pr.Number, pr.HeadSHA, scope, p.scopeOutcomeTTL()); err != nil {
+				p.logger.Warn("Kustomization retirement deferred: could not record it for its head",
 					"owner", owner, "repo", repo, "pr", pr.Number, "kustomization", scope, "error", err.Error())
+				continue
 			}
+			p.dedupe.RemovePRScope(owner, repo, pr.Number, scope)
 		}
 		keepMark[pr.Number] = true
 		// Record this head's outcome so a later re-eval can skip re-polling it
@@ -1330,7 +1333,13 @@ func (p *Processor) reconcileLabels(ctx context.Context, owner, repo, scope stri
 	// (a new push) knows this scope is expected before declaring success.
 	p.dedupe.AddPRScope(owner, repo, pr.Number, scope, p.scopeOutcomeTTL())
 	// And to the head's own set, which a later return to the head re-lists.
-	p.dedupe.AddHeadScope(owner, repo, pr.Number, pr.HeadSHA, scope, p.scopeOutcomeTTL())
+	// Not saved, the delivery is retried: skipped events would only backfill
+	// it, and a return before then would turn green without this scope.
+	if err := p.dedupe.AddHeadScope(owner, repo, pr.Number, pr.HeadSHA, scope, p.scopeOutcomeTTL()); err != nil {
+		p.logger.Warn("PR label update deferred: could not record the Kustomization for its head",
+			"owner", owner, "repo", repo, "pr", pr.Number, "head_sha", pr.HeadSHA, "kustomization", scope, "error", err.Error())
+		return fmt.Errorf("record the head's Kustomization: %w", err)
+	}
 	err := p.applyPRLabel(ctx, owner, repo, pr, outcome)
 	if errors.Is(err, bridgegithub.ErrPRHeadMoved) {
 		return fmt.Errorf("%w: %w", errVisitObsolete, err)
@@ -1401,6 +1410,19 @@ func (p *Processor) resolveHeadEpochs(ctx context.Context, owner, repo string, p
 	return out, nil
 }
 
+// backfillHeadScopes adds the Kustomizations with an outcome on pr's visit to
+// the head's set, leaving entries already there (a retirement included) as
+// they are. Best-effort: a later skipped event retries.
+func (p *Processor) backfillHeadScopes(owner, repo string, pr bridgegithub.PRInfo) {
+	for scope := range p.dedupe.ScopeOutcomes(owner, repo, pr.Number, pr.AdmissionKey()) {
+		if err := p.dedupe.BackfillHeadScope(owner, repo, pr.Number, pr.HeadSHA, scope, p.scopeOutcomeTTL()); err != nil {
+			p.logger.Debug("head Kustomization backfill failed; a later event retries",
+				"owner", owner, "repo", repo, "pr", pr.Number, "head_sha", pr.HeadSHA, "kustomization", scope, "error", err.Error())
+			return
+		}
+	}
+}
+
 // errHeadScopesUnreadable wraps a backend error reading a head's expected
 // Kustomizations (see relistHeadScopes).
 var errHeadScopesUnreadable = errors.New("head's Kustomizations unreadable")
@@ -1420,9 +1442,21 @@ func (p *Processor) relistHeadScopes(owner, repo string, pr bridgegithub.PRInfo)
 	if !p.cfg.PRLabelEnabled {
 		return nil
 	}
-	scopes, err := p.dedupe.ReadHeadScopes(owner, repo, pr.Number, pr.HeadSHA)
+	scopes, recorded, err := p.dedupe.ReadHeadScopes(owner, repo, pr.Number, pr.HeadSHA)
 	if err != nil {
 		return fmt.Errorf("%w: %w", errHeadScopesUnreadable, err)
+	}
+	if !recorded {
+		// A head analysed before the set existed: its outcomes under the
+		// plain head key (its visits then) name its Kustomizations, less one
+		// that reported its own removal.
+		for scope := range p.dedupe.ScopeOutcomes(owner, repo, pr.Number, pr.HeadSHA) {
+			ns, name, _ := strings.Cut(scope, "/")
+			if rec, ok := p.dedupe.LastPROutcome(ns, name, pr.Number, pr.HeadSHA); ok && rec == outcomeRecordSelfRemoval {
+				continue
+			}
+			scopes = append(scopes, scope)
+		}
 	}
 	for _, scope := range scopes {
 		if err := p.dedupe.ListPRScope(owner, repo, pr.Number, scope, p.scopeOutcomeTTL()); err != nil {
@@ -1616,7 +1650,10 @@ func (p *Processor) reassertPRLabel(ctx context.Context, owner, repo string, pr 
 	// which only some scopes reported would be re-asserted as flux-success.
 	p.dedupe.TouchScopeOutcomes(owner, repo, pr.Number, pr.AdmissionKey(), p.scopeOutcomeTTL())
 	p.dedupe.TouchPRScopes(owner, repo, pr.Number, p.scopeOutcomeTTL())
-	p.dedupe.TouchHeadScopes(owner, repo, pr.Number, pr.HeadSHA, p.scopeOutcomeTTL())
+	// The head's own set too, backfilled from the outcomes (a retired or
+	// de-scoped Kustomization isn't added back): it is missing for heads
+	// analysed before it existed, or when a delivery's write of it failed.
+	p.backfillHeadScopes(owner, repo, pr)
 	if err := p.applyPRLabel(ctx, owner, repo, pr, bridgegithub.OutcomeNone); err != nil {
 		p.logger.Debug("PR label re-assert on a skipped head failed; a later event retries",
 			"owner", owner, "repo", repo, "pr", pr.Number, "head_sha", pr.HeadSHA, "error", err.Error())

@@ -755,3 +755,93 @@ func TestDeliver_UnreadableVisitChangesNothing(t *testing.T) {
 		})
 	}
 }
+
+// breakHeadScopes turns the head's Redis set into a plain string, so every
+// write of it fails (WRONGTYPE) while the rest of the backend works.
+func breakHeadScopes(t *testing.T, cache *dedupe.Cache, mr *miniredis.Miniredis, head string) {
+	t.Helper()
+	_ = cache.AddHeadScope("owner", "repo", 42, head, "probe", 0)
+	for _, k := range mr.Keys() {
+		if strings.HasSuffix(k, ":expect:"+head) {
+			mr.Del(k)
+			if err := mr.Set(k, "broken"); err != nil {
+				t.Fatalf("set %s: %v", k, err)
+			}
+			return
+		}
+	}
+	t.Fatalf("no head set key among %v", mr.Keys())
+}
+
+// A delivery whose Kustomization can't be recorded in its head's set is
+// retried (the mark is released): kept, skipped events would only backfill
+// it, and a return to the head before then would turn green without it. A
+// retirement whose record fails is retried the same way, and leaves the
+// Kustomization on the roster until it lands.
+func TestDeliver_UnsavedHeadScopeIsRetried(t *testing.T) {
+	for _, retire := range []bool{false, true} {
+		t.Run(fmt.Sprintf("retire=%v", retire), func(t *testing.T) {
+			cache, mr := newRedisDedupe(t)
+			commenterMock := &fakeCommenter{prNumber: 42, prState: "open", prHeadSHA: "h1"}
+			cfg := &config.Config{GitHubRepo: "owner/repo", LLMProvider: "none", PRLabelEnabled: true, CommentOnSuccess: true}
+			proc := New(cfg, &fakeMCPClient{}, nil, nil, commenterMock, nil, cache, slog.Default())
+			_ = cache.SetPRHeadEpoch("owner", "repo", 42, "h1", "", 0)
+			cache.AddPRScope("owner", "repo", 42, "default/web", 0)
+			breakHeadScopes(t, cache, mr, "h1")
+
+			d := prDelivery{owner: "owner", repo: "repo", ns: "default", name: "web", body: "report", outcome: bridgegithub.OutcomeSuccess}
+			if retire {
+				d.record, d.retireScope = outcomeRecordSelfRemoval, true
+			}
+			keepMark := map[int]bool{}
+			if _, err := proc.deliver(context.Background(), d, []bridgegithub.PRInfo{{Number: 42, State: "open", HeadSHA: "h1"}}, keepMark); err != nil {
+				t.Fatalf("deliver: %v", err)
+			}
+			if keepMark[42] {
+				t.Error("the mark was kept although the head's set wasn't written; nothing would retry it")
+			}
+			if !slices.Contains(cache.PRScopes("owner", "repo", 42), "default/web") {
+				t.Errorf("web left the roster before its head's set was written: %v", cache.PRScopes("owner", "repo", 42))
+			}
+		})
+	}
+}
+
+// Heads analysed before the per-head set existed have none. A skipped event
+// for such a head fills it from the visit's outcomes, and a return to one
+// that still has none falls back to its outcomes under the plain head key,
+// less a Kustomization that reported its own removal there.
+func TestHeadScopes_LegacyHeadsAreBackfilled(t *testing.T) {
+	setup := func(t *testing.T) (*dedupe.Cache, *fakeCommenter, *Processor) {
+		cache, _ := newRedisDedupe(t)
+		commenterMock := &fakeCommenter{prNumber: 42, prState: "open", prHeadSHA: "h1"}
+		cfg := &config.Config{GitHubRepo: "owner/repo", LLMProvider: "none", PRLabelEnabled: true}
+		proc := New(cfg, &fakeMCPClient{}, nil, nil, commenterMock, nil, cache, slog.Default())
+		for _, scope := range []string{"default/api", "default/web", "default/old"} {
+			cache.PutScopeOutcome("owner", "repo", 42, "h1", scope, "success", 0) // before the upgrade
+		}
+		cache.RecordPROutcome("default", "old", 42, "h1", outcomeRecordSelfRemoval, 0)
+		return cache, commenterMock, proc
+	}
+	sorted := func(s []string) []string { slices.Sort(s); return s }
+
+	t.Run("skipped event", func(t *testing.T) {
+		cache, _, proc := setup(t)
+		_ = cache.AddHeadScope("owner", "repo", 42, "h1", "default/old", 0)
+		_ = cache.RetireHeadScope("owner", "repo", 42, "h1", "default/old", 0)
+		proc.reassertPRLabel(context.Background(), "owner", "repo", bridgegithub.PRInfo{Number: 42, State: "open", HeadSHA: "h1"})
+		if got, _, err := cache.ReadHeadScopes("owner", "repo", 42, "h1"); err != nil || !slices.Equal(sorted(got), []string{"default/api", "default/web"}) {
+			t.Errorf("head set after a skipped event = %v, %v; want api and web (old stays retired)", got, err)
+		}
+	})
+	t.Run("return without a set", func(t *testing.T) {
+		cache, _, proc := setup(t)
+		_ = cache.SetPRHeadEpoch("owner", "repo", 42, "h2", "e2", 0)
+		if _, err := proc.resolveHeadEpochs(context.Background(), "owner", "repo", []bridgegithub.PRInfo{{Number: 42, State: "open", HeadSHA: "h1"}}); err != nil {
+			t.Fatalf("resolveHeadEpochs: %v", err)
+		}
+		if got := sorted(cache.PRScopes("owner", "repo", 42)); !slices.Equal(got, []string{"default/api", "default/web"}) {
+			t.Errorf("roster after the return = %v, want api and web", got)
+		}
+	})
+}

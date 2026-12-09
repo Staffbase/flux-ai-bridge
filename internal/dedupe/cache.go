@@ -576,43 +576,90 @@ func headScopesHead(head string) string {
 	return "expect:" + strings.ToLower(head)
 }
 
+// headScopeRetired marks a Kustomization the head retired (it reported its
+// own removal there): kept, so a backfill can't add it again, but not read as
+// expected.
+const headScopeRetired = "retired"
+
 // AddHeadScope records that `scope` belongs to the PR head `head`: it
 // reported on a visit to the head. Unlike a visit's scope outcomes, the set
-// is per head and carried across visits, until the head de-scopes or retires
-// the scope (RemoveHeadScope), so a return to the head knows every
-// Kustomization it carries even when its last visit ended before all of them
-// reported. Best-effort like PutScopeOutcome; ttl bounds the Redis record,
-// refreshed on each call.
-func (c *Cache) AddHeadScope(owner, repo string, pr int, head, scope string, ttl time.Duration) {
-	c.PutScopeOutcome(owner, repo, pr, headScopesHead(head), scope, rosterListed, ttl)
+// is per head and carried across visits, until the head de-scopes
+// (RemoveHeadScope) or retires (RetireHeadScope) the scope, so a return to the
+// head knows every Kustomization it carries even when its last visit ended
+// before all of them reported. A report replaces a retirement: the
+// Kustomization is there after all. ttl bounds the Redis record, refreshed on
+// each call. The error is the backend's, so a delivery whose scope wasn't
+// recorded can be retried.
+func (c *Cache) AddHeadScope(owner, repo string, pr int, head, scope string, ttl time.Duration) error {
+	return c.setHeadScope(owner, repo, pr, head, scope, rosterListed, false, ttl)
 }
 
-// RemoveHeadScope drops `scope` from the head's expected Kustomizations (the
-// head de-scoped or retired it), with the backend error.
+// BackfillHeadScope is AddHeadScope for a scope known from a visit's recorded
+// outcomes rather than from a report: it leaves an entry already there
+// (listed or retired) as it is. For heads whose set wasn't recorded, as for
+// those analysed before the set existed.
+func (c *Cache) BackfillHeadScope(owner, repo string, pr int, head, scope string, ttl time.Duration) error {
+	return c.setHeadScope(owner, repo, pr, head, scope, rosterListed, true, ttl)
+}
+
+// RetireHeadScope records that the head retired `scope`: the Kustomization
+// reported its own removal there, so a return to the head doesn't wait for
+// it. The error is the backend's.
+func (c *Cache) RetireHeadScope(owner, repo string, pr int, head, scope string, ttl time.Duration) error {
+	return c.setHeadScope(owner, repo, pr, head, scope, headScopeRetired, false, ttl)
+}
+
+func (c *Cache) setHeadScope(owner, repo string, pr int, head, scope, value string, onlyIfAbsent bool, ttl time.Duration) error {
+	if c == nil || c.s == nil {
+		return nil
+	}
+	key := labelStateKey(owner, repo, pr, headScopesHead(head))
+	if r, ok := c.s.(*redisStore); ok {
+		if onlyIfAbsent {
+			return r.hsetNX(key, scope, value, ttl)
+		}
+		return r.hset(key, scope, value, ttl)
+	}
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if c.labels == nil {
+		return nil
+	}
+	prev, _ := c.labels.Get(key)
+	if _, present := prev[scope]; present && onlyIfAbsent {
+		return nil
+	}
+	next := make(map[string]string, len(prev)+1)
+	for k, v := range prev {
+		next[k] = v
+	}
+	next[scope] = value
+	c.labels.Add(key, next)
+	return nil
+}
+
+// RemoveHeadScope drops `scope` from the head's set (the head de-scoped it),
+// with the backend error.
 func (c *Cache) RemoveHeadScope(owner, repo string, pr int, head, scope string) error {
 	_, err := c.RemoveScopeOutcome(owner, repo, pr, headScopesHead(head), scope)
 	return err
 }
 
-// TouchHeadScopes renews the expiry of the head's expected Kustomizations
-// without changing them. Best-effort.
-func (c *Cache) TouchHeadScopes(owner, repo string, pr int, head string, ttl time.Duration) {
-	c.TouchScopeOutcomes(owner, repo, pr, headScopesHead(head), ttl)
-}
-
-// ReadHeadScopes returns the head's expected Kustomizations, with the backend
-// read error: a return to the head that can't read them can't tell which
+// ReadHeadScopes returns the head's expected Kustomizations (retired ones
+// left out), and whether the head has a set at all, with the backend read
+// error: a return to the head that can't read them can't tell which
 // Kustomizations its flux-success must wait for.
-func (c *Cache) ReadHeadScopes(owner, repo string, pr int, head string) ([]string, error) {
+func (c *Cache) ReadHeadScopes(owner, repo string, pr int, head string) (scopes []string, recorded bool, err error) {
 	m, err := c.readLabelState(labelStateKey(owner, repo, pr, headScopesHead(head)))
 	if err != nil {
-		return nil, err
+		return nil, false, err
 	}
-	out := make([]string, 0, len(m))
-	for scope := range m {
-		out = append(out, scope)
+	for scope, v := range m {
+		if v != headScopeRetired {
+			scopes = append(scopes, scope)
+		}
 	}
-	return out, nil
+	return scopes, len(m) > 0, nil
 }
 
 // ListPRScope is AddPRScope with the backend error, for a caller that must not
