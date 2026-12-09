@@ -650,6 +650,38 @@ func TestPRHeadEpoch_SurvivesLabelStateChurn(t *testing.T) {
 	}
 }
 
+// A PR without a recorded visit may be one whose visit was lost. In memory,
+// once the visits LRU evicted a visit, a first visit gets an epoch naming the
+// eviction count, so it can't reuse the records of a visit recorded before.
+// Redis keeps the plain head key (its visits outlive their records), so the
+// records written before an upgrade stay valid.
+func TestFirstVisitEpoch_NamesVisitEvictions(t *testing.T) {
+	c := dedupe.NewNoExpiry(2)
+	for pr := 1; pr <= 2; pr++ {
+		_ = c.SetPRHeadEpoch("o", "r", pr, "h", "", 0)
+	}
+	if got := c.FirstVisitEpoch(); got != "" {
+		t.Fatalf("FirstVisitEpoch before any eviction = %q, want \"\"", got)
+	}
+	_ = c.SetPRHeadEpoch("o", "r", 3, "h", "", 0) // evicts PR 1's visit
+	first := c.FirstVisitEpoch()
+	if first == "" {
+		t.Fatal("FirstVisitEpoch after an eviction = \"\", want an epoch of its own")
+	}
+	_ = c.SetPRHeadEpoch("o", "r", 4, "h", "", 0) // evicts PR 2's visit
+	if got := c.FirstVisitEpoch(); got == first || got == "" {
+		t.Errorf("FirstVisitEpoch after a second eviction = %q, want one differing from %q", got, first)
+	}
+
+	r, _ := newRedis(t)
+	for pr := 1; pr <= 10; pr++ {
+		_ = r.SetPRHeadEpoch("o", "r", pr, "h", "", 0)
+	}
+	if got := r.FirstVisitEpoch(); got != "" {
+		t.Errorf("Redis FirstVisitEpoch = %q, want \"\" (the plain head key)", got)
+	}
+}
+
 // In memory, the roster and a head's outcomes share the label-state LRU with
 // every other PR's. A skipped head touches them, so the LRU keeps them while
 // other PRs' label state comes and goes; evicted, the roster would read as

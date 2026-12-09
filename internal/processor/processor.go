@@ -1354,7 +1354,10 @@ func (p *Processor) reconcileLabels(ctx context.Context, owner, repo, scope stri
 // such event). A lookup GitHub contradicts is stale: the PR is dropped from
 // this event, whose analysis would describe a head the PR doesn't carry; the
 // events of the live head report it. A head's first recorded visit keeps an
-// empty epoch, so the bridge's existing records still apply after an upgrade.
+// empty epoch, so the bridge's existing records still apply after an upgrade;
+// in memory, once a visit was evicted, it gets one naming the eviction count
+// instead (see FirstVisitEpoch), so a lost visit can't revive an earlier
+// visit's records.
 //
 // A dedupe backend error reading the visit fails the event like a failed
 // admission write does ("dedupe unavailable"): analysed without its visit, a
@@ -1429,7 +1432,9 @@ func (p *Processor) resolveHeadEpoch(ctx context.Context, owner, repo string, pr
 			p.dedupe.TouchPRHeadEpoch(owner, repo, pr.Number, p.visitTTL())
 			return pr, true, nil
 		}
-		next := "" // a head's first recorded visit keeps the plain head key
+		// A head's first recorded visit keeps the plain head key, unless the
+		// backend may have lost a visit (see FirstVisitEpoch).
+		next := p.dedupe.FirstVisitEpoch()
 		if known {
 			live, lerr := p.commenter.LivePRHead(ctx, owner, repo, pr.Number)
 			if lerr != nil {
@@ -1465,6 +1470,9 @@ func (p *Processor) resolveHeadEpoch(ctx context.Context, owner, repo string, pr
 		if known {
 			p.logger.Info("PR head changed; this visit to the head is analysed afresh",
 				"owner", owner, "repo", repo, "pr", pr.Number, "head_sha", pr.HeadSHA, "previous_head", head, "epoch", next)
+		} else if next != "" {
+			p.logger.Info("PR has no recorded head visit and the in-memory dedupe has evicted visits; this head is analysed afresh",
+				"owner", owner, "repo", repo, "pr", pr.Number, "head_sha", pr.HeadSHA, "epoch", next)
 		}
 		return pr, true, nil
 	}

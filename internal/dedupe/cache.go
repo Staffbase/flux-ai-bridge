@@ -48,6 +48,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	lru "github.com/hashicorp/golang-lru/v2"
@@ -116,6 +117,8 @@ type Cache struct {
 	// head's first visit, whose admission marks may still be held. nil for
 	// the Redis-backed Cache (a HASH) and the disabled Cache.
 	visits *lru.Cache[string, string]
+	// lostVisits counts visits the visits LRU evicted; see FirstVisitEpoch.
+	lostVisits atomic.Uint64
 	// cooldowns holds, per admission mark, the time an ExpirePR cooldown lapses
 	// — the in-memory stand-in for a Redis key expiry. nil for the Redis-backed
 	// Cache (EXPIRE) and the disabled Cache.
@@ -153,9 +156,10 @@ func New(ttl time.Duration, capacity int) *Cache {
 	outcomes, _ := lru.New[Key, string](capacity)
 	labels, _ := lru.New[string, map[string]string](capacity)
 	reevals, _ := lru.New[Key, int](capacity)
-	visits, _ := lru.New[string, string](capacity)
 	cooldowns, _ := lru.New[Key, time.Time](capacity)
-	return &Cache{s: expirable.NewLRU[Key, time.Time](capacity, nil, ttl), outcomes: outcomes, labels: labels, reevals: reevals, visits: visits, cooldowns: cooldowns}
+	c := &Cache{s: expirable.NewLRU[Key, time.Time](capacity, nil, ttl), outcomes: outcomes, labels: labels, reevals: reevals, cooldowns: cooldowns}
+	c.visits = c.newVisits(capacity)
+	return c
 }
 
 // NewNoExpiry constructs a Cache whose entries never expire. Eviction is
@@ -172,9 +176,16 @@ func NewNoExpiry(capacity int) *Cache {
 	outcomes, _ := lru.New[Key, string](capacity)
 	labels, _ := lru.New[string, map[string]string](capacity)
 	reevals, _ := lru.New[Key, int](capacity)
-	visits, _ := lru.New[string, string](capacity)
 	cooldowns, _ := lru.New[Key, time.Time](capacity)
-	return &Cache{s: c, outcomes: outcomes, labels: labels, reevals: reevals, visits: visits, cooldowns: cooldowns}
+	cache := &Cache{s: c, outcomes: outcomes, labels: labels, reevals: reevals, cooldowns: cooldowns}
+	cache.visits = cache.newVisits(capacity)
+	return cache
+}
+
+// newVisits builds the in-memory visits LRU, counting its evictions.
+func (c *Cache) newVisits(capacity int) *lru.Cache[string, string] {
+	visits, _ := lru.NewWithEvict(capacity, func(string, string) { c.lostVisits.Add(1) })
+	return visits
 }
 
 // WithMaxTTL sets the backstop expiry for Redis-backed records written with
@@ -619,6 +630,28 @@ func (c *Cache) PRHeadEpoch(owner, repo string, pr int) (head, epoch string, ok 
 	}
 	head, epoch, _ = strings.Cut(v, "|")
 	return head, epoch, true, nil
+}
+
+// FirstVisitEpoch is the epoch of a head visit for a PR without a recorded
+// visit. Such a PR may also be one whose visit was lost, and a return to an
+// earlier head must not reuse the records of that head's earlier visit.
+//
+// With Redis it is "": a head's first visit keeps the plain head key, so the
+// records written before head visits existed stay valid across an upgrade, and
+// a recorded visit outlives every record keyed by it (its TTL is renewed past
+// theirs). In memory, a visit can be evicted while records keyed by it are
+// still held (they live in other LRUs), so after the first eviction the
+// epoch names the eviction count: a first visit then differs from every visit
+// recorded before the eviction, and the head is analysed afresh. Nothing
+// predates the in-memory store, which starts empty on every restart.
+func (c *Cache) FirstVisitEpoch() string {
+	if c == nil || c.visits == nil {
+		return ""
+	}
+	if n := c.lostVisits.Load(); n > 0 {
+		return "lost" + strconv.FormatUint(n, 10)
+	}
+	return ""
 }
 
 // SetPRHeadEpoch records head as the PR's live head, visited in epoch. The

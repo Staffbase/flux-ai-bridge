@@ -1077,6 +1077,54 @@ func TestProcess_PRLabel_ExhaustedReEvalReassertsItsLabel(t *testing.T) {
 	}
 }
 
+// In memory, a PR's visit can be evicted while its earlier visits' admission
+// marks are still held (they live in another LRU). A return to h1 after h1 →
+// h2 and such an eviction must still be analysed afresh: read as h1's first
+// visit with the plain head key, it would find h1's old mark and keep the
+// label of the cluster state before the return.
+func TestProcess_LostVisitReanalysesTheReturn(t *testing.T) {
+	mcpMock := &fakeMCPClient{
+		data:      []byte(kustomizationOneInventoryEntry),
+		resources: map[string][]byte{"v1|ConfigMap|any|default": []byte(healthyConfigMapYAML)},
+	}
+	commenterMock := &fakeCommenter{prNumber: 42, prState: "open", prHeadSHA: "h1"}
+	cfg := &config.Config{
+		GitHubRepo: "owner/repo", LLMProvider: "none", PRLabelEnabled: true, CommentOnSuccess: true,
+		ReadinessPollInterval: time.Millisecond, ReadinessPollTimeout: 10 * time.Millisecond,
+	}
+	const capacity = 4
+	cache := dedupe.NewNoExpiry(capacity)
+	proc := New(cfg, mcpMock, readiness.NewChecker(mcpMock), nil, commenterMock, nil, cache, slog.Default())
+	ctx := context.Background()
+	event := eventv1.Event{
+		InvolvedObject: corev1.ObjectReference{Kind: "Kustomization", Name: "apps", Namespace: "default"},
+		Severity:       eventv1.EventSeverityInfo,
+		Reason:         "ReconciliationSucceeded",
+	}
+	for _, head := range []string{"h1", "h2"} {
+		commenterMock.prHeadSHA = head
+		if err := proc.Process(ctx, event, "srcrev"); err != nil {
+			t.Fatalf("Process %s: %v", head, err)
+		}
+	}
+	// Other PRs' events evict this PR's visit; its two marks stay.
+	for pr := 100; pr < 100+capacity; pr++ {
+		_ = cache.SetPRHeadEpoch("owner", "repo", pr, "x", "", 0)
+	}
+	if _, _, known, _ := cache.PRHeadEpoch("owner", "repo", 42); known {
+		t.Fatal("setup: the PR's visit is still recorded")
+	}
+	posts := len(commenterMock.posts)
+
+	commenterMock.prHeadSHA = "h1"
+	if err := proc.Process(ctx, event, "srcrev"); err != nil {
+		t.Fatalf("Process after the return to h1: %v", err)
+	}
+	if len(commenterMock.posts) != posts+1 {
+		t.Errorf("the return to h1 after a lost visit must be analysed afresh; posts %d → %d", posts, len(commenterMock.posts))
+	}
+}
+
 // A force-push back to an analysed head is a new deploy (the cluster rolls
 // back to it), so that visit is analysed afresh, also when the head was
 // frozen healthy. Its earlier scope outcomes don't count: the label is held at
