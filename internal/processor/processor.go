@@ -1544,9 +1544,15 @@ var errVisitObsolete = errors.New("the PR moved to another head, or returned to 
 // that visit still in flight describes a cluster state the PR has left, so it
 // must not change the comment, the label or the roster, which the current
 // visit's events own. A recorded visit always names a head GitHub confirmed as
-// live (see resolveHeadEpoch), so another head there means the PR moved; no
-// recorded visit means nothing is known to have replaced this one, and a PR
+// live (see resolveHeadEpoch), so another head there means the PR moved. A PR
 // without a head has no visit (resolveHeadEpochs passes it through).
+//
+// No recorded visit is current only for an analysis under the epoch the next
+// event would give the head (FirstVisitEpoch): a first visit, or one from
+// before visits were recorded. Any other epoch was recorded and has since
+// been lost (evicted in memory, where FirstVisitEpoch has moved on since), and
+// a later visit may have replaced it before the loss, so the analysis fails
+// closed as obsolete.
 //
 // An unreadable record returns the error: the caller can't tell an obsolete
 // visit from the current one, so it changes nothing and leaves the PR to a
@@ -1559,7 +1565,10 @@ func (p *Processor) visitObsolete(owner, repo string, pr bridgegithub.PRInfo) (b
 	if err != nil {
 		return false, fmt.Errorf("dedupe unavailable: PR head visit unreadable: %w", err)
 	}
-	return known && (!strings.EqualFold(head, pr.HeadSHA) || epoch != pr.Epoch), nil
+	if !known {
+		return pr.Epoch != p.dedupe.FirstVisitEpoch(), nil
+	}
+	return !strings.EqualFold(head, pr.HeadSHA) || epoch != pr.Epoch, nil
 }
 
 // reassertPRLabel rewrites the PR's label from the outcomes already recorded

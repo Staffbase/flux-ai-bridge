@@ -666,19 +666,21 @@ func (c *Cache) FirstVisitEpoch() string {
 // to the previous head look like the same visit, so the caller must not
 // analyse under it.
 //
-// It also keeps epoch as the head's latest visit (see HeadLastEpoch), written
-// first: a visit recorded without it would leave a later return to the head
-// unable to find what this visit reported.
+// It also keeps epoch as the head's latest visit (see HeadLastEpoch), in the
+// same write, so a later return to the head can find what this visit
+// reported. In Redis the record's expiry is only ever extended to ttl, never
+// shortened: records written under longer settings (a lowered
+// DEDUPE_PR_REEVAL_TTL) are still keyed by visits it holds.
 func (c *Cache) SetPRHeadEpoch(owner, repo string, pr int, head, epoch string, ttl time.Duration) error {
 	if c == nil || c.s == nil {
 		return nil
 	}
 	key := headEpochKey(owner, repo, pr)
 	if r, ok := c.s.(*redisStore); ok {
-		if err := r.hset(key, headVisitField(head), epoch, ttl); err != nil {
-			return err
-		}
-		return r.hset(key, "v", head+"|"+epoch, ttl)
+		// One write: the head's latest epoch and the visit land together. The
+		// expiry is only ever extended, so a visit written under shorter
+		// settings than earlier records still outlives them.
+		return r.hsetKeepingExpiry(key, map[string]string{headVisitField(head): epoch, "v": head + "|" + epoch}, ttl)
 	}
 	c.mu.Lock()
 	defer c.mu.Unlock()
@@ -726,15 +728,15 @@ func (c *Cache) HeadLastEpoch(owner, repo string, pr int, head string) (epoch st
 
 // TouchPRHeadEpoch renews the PR's recorded visit without changing it, so it
 // outlives the records keyed by it (admission marks, outcome records, scope
-// outcomes) that later events write. Best-effort; in memory it marks the
-// visit as recently used.
+// outcomes) that later events write. Like SetPRHeadEpoch it never shortens
+// the expiry. Best-effort; in memory it marks the visit as recently used.
 func (c *Cache) TouchPRHeadEpoch(owner, repo string, pr int, ttl time.Duration) {
 	if c == nil || c.s == nil {
 		return
 	}
 	key := headEpochKey(owner, repo, pr)
 	if r, ok := c.s.(*redisStore); ok {
-		r.expireLabelState(key, ttl)
+		r.extendLabelStateExpiry(key, ttl)
 		return
 	}
 	c.mu.Lock()

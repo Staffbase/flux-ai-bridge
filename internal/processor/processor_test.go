@@ -1407,6 +1407,44 @@ func TestDescopeLabel_ObsoleteVisitLeavesTheRoster(t *testing.T) {
 	}
 }
 
+// A visit lost while an analysis of it is in flight (evicted in memory) can
+// have been replaced first: after h1 → h2 → h1, the return's visit is
+// evicted while h1's first analysis still runs. With no visit recorded, that
+// analysis must not deliver over the return's comment and label. Only one
+// under the epoch the next event would assign (FirstVisitEpoch) is current.
+func TestDeliver_LostVisitFailsClosed(t *testing.T) {
+	cache := dedupe.NewNoExpiry(2)
+	commenterMock := &fakeCommenter{prNumber: 42, prState: "open", prHeadSHA: "h1"}
+	cfg := &config.Config{GitHubRepo: "owner/repo", LLMProvider: "none", PRLabelEnabled: true, CommentOnSuccess: true}
+	proc := New(cfg, &fakeMCPClient{}, nil, nil, commenterMock, nil, cache, slog.Default())
+	for _, v := range []struct{ head, epoch string }{{"h1", ""}, {"h2", "e2"}, {"h1", "e3"}} {
+		_ = cache.SetPRHeadEpoch("owner", "repo", 42, v.head, v.epoch, 0)
+	}
+	for pr := 100; pr < 102; pr++ { // other PRs' visits evict PR 42's
+		_ = cache.SetPRHeadEpoch("owner", "repo", pr, "x", "", 0)
+	}
+	if _, _, known, _ := cache.PRHeadEpoch("owner", "repo", 42); known {
+		t.Fatal("setup: the PR's visit is still recorded")
+	}
+
+	d := prDelivery{owner: "owner", repo: "repo", ns: "default", name: "apps", body: "stale", outcome: bridgegithub.OutcomeSuccess}
+	keepMark := map[int]bool{}
+	if _, err := proc.deliver(context.Background(), d, []bridgegithub.PRInfo{{Number: 42, State: "open", HeadSHA: "h1"}}, keepMark); err != nil {
+		t.Fatalf("deliver: %v", err)
+	}
+	if len(commenterMock.posts) != 0 || len(commenterMock.labelCalls) != 0 {
+		t.Errorf("an analysis of a lost visit delivered: posts %d, labels %d", len(commenterMock.posts), len(commenterMock.labelCalls))
+	}
+
+	current := bridgegithub.PRInfo{Number: 42, State: "open", HeadSHA: "h1", Epoch: cache.FirstVisitEpoch()}
+	if _, err := proc.deliver(context.Background(), d, []bridgegithub.PRInfo{current}, keepMark); err != nil {
+		t.Fatalf("deliver current: %v", err)
+	}
+	if len(commenterMock.posts) != 1 {
+		t.Errorf("an analysis under the next first visit's epoch must deliver; posts %d", len(commenterMock.posts))
+	}
+}
+
 // An event whose attribution finds the PR no longer touching this
 // Kustomization removes the PR's comment here, but only for the PR's current
 // visit: an event of a head the PR has left (or of an earlier visit to its
@@ -1456,10 +1494,13 @@ func TestFilterPRs_ObsoleteVisitKeepsTheComment(t *testing.T) {
 // de-scopes web, and the PR returns to h1: the return redeploys web too, so
 // its flux-success must wait for web's report, not only for api's. A
 // Kustomization that reported its own removal on h1's earlier visit was
-// deleted then and stays off.
+// deleted then and stays off. A de-scope still pending on h2 (its label write
+// failed, so its marker stays) doesn't keep web off either.
 func TestResolveHeadEpochs_ReturnRelistsTheHeadsScopes(t *testing.T) {
-	for _, selfRemoved := range []bool{false, true} {
-		t.Run(fmt.Sprintf("web self-removed=%v", selfRemoved), func(t *testing.T) {
+	cases := []struct{ selfRemoved, pending bool }{{false, false}, {false, true}, {true, false}}
+	for _, tc := range cases {
+		selfRemoved := tc.selfRemoved
+		t.Run(fmt.Sprintf("web self-removed=%v/de-scope pending=%v", tc.selfRemoved, tc.pending), func(t *testing.T) {
 			cache := dedupe.NewNoExpiry(64)
 			commenterMock := &fakeCommenter{prNumber: 42, prState: "open"}
 			cfg := &config.Config{GitHubRepo: "owner/repo", LLMProvider: "none", PRLabelEnabled: true}
@@ -1488,9 +1529,17 @@ func TestResolveHeadEpochs_ReturnRelistsTheHeadsScopes(t *testing.T) {
 				cache.RecordPROutcome("default", "web", 42, h1.AdmissionKey(), outcomeRecordSelfRemoval, 0)
 			}
 			h2 := visit("h2")
+			reconcile("default/api", h2) // so h2's de-scope writes a label
+			if tc.pending {
+				commenterMock.labelErr = errors.New("label write failed")
+			}
 			proc.descopeLabel(ctx, "owner", "repo", h2, "default/web")
+			commenterMock.labelErr = nil
 			if roster := cache.PRScopes("owner", "repo", 42); slices.Contains(roster, "default/web") {
 				t.Fatalf("setup: h2's de-scope left web on the roster: %v", roster)
+			}
+			if _, descoping, _ := cache.ReadPRScopeState("owner", "repo", 42, "default/web"); descoping != tc.pending {
+				t.Fatalf("setup: web's de-scope marker = %v, want %v", descoping, tc.pending)
 			}
 
 			back := visit("h1")

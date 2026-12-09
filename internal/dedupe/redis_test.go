@@ -650,6 +650,32 @@ func TestPRHeadEpoch_SurvivesLabelStateChurn(t *testing.T) {
 	}
 }
 
+// A visit's expiry is only ever extended: records written under longer
+// settings (a lowered DEDUPE_PR_REEVAL_TTL) are still keyed by the visits it
+// holds, so neither a new visit nor a renewal under shorter settings may let
+// it lapse before them. A longer renewal extends it as usual.
+func TestPRHeadEpoch_ExpiryIsNeverShortened(t *testing.T) {
+	c, mr := newRedis(t)
+	key := "flux-ai-bridge:dedupe:label:o/r:pr42:head"
+	_ = c.SetPRHeadEpoch("o", "r", 42, "h1", "", 30*24*time.Hour)
+	if got := mr.TTL(key); got != 30*24*time.Hour {
+		t.Fatalf("new visit TTL = %v, want 30 days", got)
+	}
+	_ = c.SetPRHeadEpoch("o", "r", 42, "h2", "e2", 7*24*time.Hour)
+	c.TouchPRHeadEpoch("o", "r", 42, 7*24*time.Hour)
+	if got := mr.TTL(key); got != 30*24*time.Hour {
+		t.Errorf("visit TTL after shorter settings = %v, want the 30 days kept", got)
+	}
+	c.TouchPRHeadEpoch("o", "r", 42, 40*24*time.Hour)
+	if got := mr.TTL(key); got != 40*24*time.Hour {
+		t.Errorf("visit TTL after a longer renewal = %v, want 40 days", got)
+	}
+	c.TouchPRHeadEpoch("o", "r", 7, time.Hour) // no visit: nothing to renew
+	if mr.Exists("flux-ai-bridge:dedupe:label:o/r:pr7:head") {
+		t.Error("renewing a missing visit created it")
+	}
+}
+
 // Each head's latest visit stays readable after the PR moved on, so a return
 // to the head can find what that visit reported.
 func TestHeadLastEpoch_KeepsEachHeadsLatestVisit(t *testing.T) {

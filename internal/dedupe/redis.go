@@ -271,6 +271,67 @@ func (r *redisStore) hset(key, field, value string, ttl time.Duration) error {
 	return err
 }
 
+// hsetKeepingExpiry writes fields to a label-state map and extends its expiry
+// to ttl, never shortening it: a key whose expiry is further out (set under
+// longer settings) keeps it, and one without an expiry stays without. A new
+// key gets ttl (none when the backstop turns ttl into "never expire").
+func (r *redisStore) hsetKeepingExpiry(key string, fields map[string]string, ttl time.Duration) error {
+	ctx, cancel := r.ctx()
+	defer cancel()
+	rk := r.labelKeyOf(key)
+	left, err := r.client.PTTL(ctx, rk).Result()
+	if err != nil {
+		return err
+	}
+	pipe := r.client.Pipeline()
+	for f, v := range fields {
+		pipe.HSet(ctx, rk, f, v)
+	}
+	r.extendExpiry(ctx, pipe, rk, left, ttl)
+	_, err = pipe.Exec(ctx)
+	return err
+}
+
+// extendLabelStateExpiry renews a label-state map's expiry like
+// expireLabelState, but never shortens it (see hsetKeepingExpiry); a missing
+// key stays missing. Best-effort.
+func (r *redisStore) extendLabelStateExpiry(key string, ttl time.Duration) {
+	ctx, cancel := r.ctx()
+	defer cancel()
+	rk := r.labelKeyOf(key)
+	left, err := r.client.PTTL(ctx, rk).Result()
+	if err == nil && left != pttlMissing {
+		pipe := r.client.Pipeline()
+		r.extendExpiry(ctx, pipe, rk, left, ttl)
+		_, err = pipe.Exec(ctx)
+	}
+	if err != nil {
+		slog.Default().Warn("dedupe: redis EXPIRE label-state failed (best-effort)",
+			"key", key, "error", err.Error())
+	}
+}
+
+// PTTL's answers for a key without an expiry and a missing key, as go-redis
+// returns them (unscaled).
+const (
+	pttlNoExpiry = time.Duration(-1)
+	pttlMissing  = time.Duration(-2)
+)
+
+// extendExpiry queues the expiry change that takes rk from its remaining
+// lifetime left (PTTL) to at least ttl.
+func (r *redisStore) extendExpiry(ctx context.Context, pipe redis.Pipeliner, rk string, left, ttl time.Duration) {
+	ttl = r.bound(ttl)
+	switch {
+	case left == pttlNoExpiry:
+		// No expiry outlasts any.
+	case ttl <= 0:
+		pipe.Persist(ctx, rk) // "never expire" outlasts any expiry
+	case left == pttlMissing || left < ttl:
+		pipe.Expire(ctx, rk, ttl) // a new key, or a shorter expiry
+	}
+}
+
 // expireLabelState renews a label-state map's expiry (EXPIRE is a no-op on a
 // missing key). A ttl the backstop turns into "never expire" leaves it as is.
 func (r *redisStore) expireLabelState(key string, ttl time.Duration) {
