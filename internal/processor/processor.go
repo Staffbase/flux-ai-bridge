@@ -1218,7 +1218,8 @@ func (p *Processor) reEvalRecordTTL() time.Duration {
 // from Redis.
 const labelStateTTL = 7 * 24 * time.Hour
 
-// scopeOutcomeTTL is how long a head's scope outcomes are kept. A skipped
+// scopeOutcomeTTL is how long a head's scope outcomes, and the PR roster that
+// decides whether they are complete, are kept. A skipped
 // head's label is re-asserted from them, so they must last as long as its
 // admission mark can keep it from being re-analysed. With re-eval on, the mark
 // lapses after the floor and a head whose records expired is analysed again,
@@ -1256,7 +1257,7 @@ func (p *Processor) reconcileLabels(ctx context.Context, owner, repo, scope, hea
 	p.dedupe.PutScopeOutcome(owner, repo, prNumber, headSHA, scope, string(outcome), p.scopeOutcomeTTL())
 	// Add this Kustomization to the PR's head-independent roster, so a later head
 	// (a new push) knows this scope is expected before declaring success.
-	p.dedupe.AddPRScope(owner, repo, prNumber, scope, labelStateTTL)
+	p.dedupe.AddPRScope(owner, repo, prNumber, scope, p.scopeOutcomeTTL())
 	err := p.applyPRLabel(ctx, owner, repo, prNumber, headSHA, outcome)
 	if errors.Is(err, bridgegithub.ErrPRHeadMoved) {
 		// This head's outcome is recorded; the label belongs to the head the
@@ -1287,7 +1288,10 @@ func (p *Processor) reassertPRLabel(ctx context.Context, owner, repo string, pr 
 	// Keep the outcomes alive while the head's events keep being skipped: a
 	// green head frozen for longer than labelStateTTL would otherwise lose them
 	// and, after a push and a force-push back, have nothing to re-assert from.
+	// The roster goes with them: expired, it reads as empty, and a head on
+	// which only some scopes reported would be re-asserted as flux-success.
 	p.dedupe.TouchScopeOutcomes(owner, repo, pr.Number, pr.HeadSHA, p.scopeOutcomeTTL())
+	p.dedupe.TouchPRScopes(owner, repo, pr.Number, p.scopeOutcomeTTL())
 	if err := p.applyPRLabel(ctx, owner, repo, pr.Number, pr.HeadSHA, bridgegithub.OutcomeNone); err != nil {
 		p.logger.Debug("PR label re-assert on a skipped head failed; a later event retries",
 			"owner", owner, "repo", repo, "pr", pr.Number, "head_sha", pr.HeadSHA, "error", err.Error())
@@ -1690,7 +1694,7 @@ func (p *Processor) descopeLabel(ctx context.Context, owner, repo string, pr bri
 		}
 	}
 	if !descoping {
-		if err := p.dedupe.MarkPRScopeDescoping(owner, repo, pr.Number, scope, labelStateTTL); err != nil {
+		if err := p.dedupe.MarkPRScopeDescoping(owner, repo, pr.Number, scope, p.scopeOutcomeTTL()); err != nil {
 			p.logger.Warn("de-scope label update deferred: could not record the pending de-scope",
 				"pr", pr.Number, "kustomization", scope, "error", err.Error())
 			return

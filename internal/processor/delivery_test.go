@@ -600,6 +600,9 @@ func TestProcess_ScopeOutcomesLiveAsLongAsTheAdmissionMark(t *testing.T) {
 	if got := labelStateKeyTTL(t, mr); got != 720*time.Hour {
 		t.Fatalf("scope outcomes TTL with re-eval off = %s, want the 720h backstop the admission mark has", got)
 	}
+	if got := mr.TTL("p:label:owner/repo:pr42:roster"); got != 720*time.Hour {
+		t.Fatalf("roster TTL with re-eval off = %s, want the 720h backstop like the outcomes", got)
+	}
 }
 
 // A head whose events keep being skipped (a green head frozen for weeks) must
@@ -629,5 +632,57 @@ func TestProcess_SkippedHeadRenewsItsScopeOutcomes(t *testing.T) {
 	}
 	if got := labelStateKeyTTL(t, mr); got != labelStateTTL {
 		t.Fatalf("scope outcomes TTL after a skip = %s, want renewed to %s", got, labelStateTTL)
+	}
+}
+
+// The roster decides whether a head's outcomes are complete, so skipped events
+// must keep it alive with them. The roster holds apps and web; on head h2 only
+// apps reports (success), so the label is held at flux-warning. apps' events
+// keep being skipped past labelStateTTL after the roster was last written: an
+// expired roster would read as empty and the re-assert would write
+// flux-success, although web never reported for h2.
+func TestProcess_SkippedHeadKeepsTheRosterAlive(t *testing.T) {
+	cache, mr := newRedisDedupe(t)
+	cache.WithMaxTTL(720 * time.Hour)
+	mcpMock := &fakeMCPClient{
+		data:      []byte(kustomizationOneInventoryEntry),
+		resources: map[string][]byte{"v1|ConfigMap|any|default": []byte(healthyConfigMapYAML)},
+	}
+	commenterMock := &fakeCommenter{prNumber: 42, prState: "open", prHeadSHA: "h1"}
+	cfg := &config.Config{
+		GitHubRepo: "owner/repo", LLMProvider: "none", PRLabelEnabled: true,
+		ReadinessPollInterval: time.Millisecond, ReadinessPollTimeout: 10 * time.Millisecond,
+		DedupePRReEvalTTL: 30 * 24 * time.Hour, // keeps the head on the "already analysed" skip
+	}
+	proc := New(cfg, mcpMock, readiness.NewChecker(mcpMock), nil, commenterMock, nil, cache, slog.Default())
+	ctx := context.Background()
+	event := eventv1.Event{InvolvedObject: corev1.ObjectReference{Kind: "Kustomization", Name: "apps", Namespace: "default"}}
+
+	// h1: apps and web report → roster {apps, web}.
+	if err := proc.Process(ctx, event, "srcrev"); err != nil {
+		t.Fatalf("Process apps@h1: %v", err)
+	}
+	if err := proc.reconcileLabels(ctx, "owner", "repo", "default/web", "h1", 42, bridgegithub.OutcomeSuccess); err != nil {
+		t.Fatalf("reconcileLabels web@h1: %v", err)
+	}
+	// h2: only apps reports → success held, flux-warning.
+	commenterMock.prHeadSHA = "h2"
+	if err := proc.Process(ctx, event, "srcrev"); err != nil {
+		t.Fatalf("Process apps@h2: %v", err)
+	}
+	last := func() labelCall { return commenterMock.labelCalls[len(commenterMock.labelCalls)-1] }
+	if l := last(); l.HeadSHA != "h2" || l.Outcome != bridgegithub.OutcomeWarning {
+		t.Fatalf("setup: label = %+v, want flux-warning on h2 (web pending)", l)
+	}
+
+	// apps' events keep being skipped, past labelStateTTL since the roster write.
+	for range 2 {
+		mr.FastForward(5 * 24 * time.Hour)
+		if err := proc.Process(ctx, event, "srcrev"); err != nil {
+			t.Fatalf("skipped Process: %v", err)
+		}
+	}
+	if l := last(); l.HeadSHA != "h2" || l.Outcome != bridgegithub.OutcomeWarning {
+		t.Fatalf("label after the roster's original expiry = %+v, want flux-warning on h2: web never reported", l)
 	}
 }

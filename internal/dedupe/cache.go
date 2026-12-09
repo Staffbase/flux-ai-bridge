@@ -558,6 +558,20 @@ func (c *Cache) AddPRScope(owner, repo string, pr int, scope string, ttl time.Du
 	}
 }
 
+// TouchPRScopes renews the expiry of a PR's roster without changing it, pending
+// de-scope markers included, so the roster lives as long as the head outcomes
+// a skipped head's label is re-asserted from: an expired roster reads as
+// empty, which would let a partial head look complete. Best-effort; the
+// in-memory roster has no expiry.
+func (c *Cache) TouchPRScopes(owner, repo string, pr int, ttl time.Duration) {
+	if c == nil || c.s == nil {
+		return
+	}
+	if r, ok := c.s.(*redisStore); ok {
+		r.expireLabelState(rosterKey(owner, repo, pr), ttl)
+	}
+}
+
 // MarkPRScopeDescoping records that `scope` is being de-scoped from the PR: it
 // leaves the roster for every reader, but stays as the retry state for the
 // label rewrite until RemovePRScope drops it. It returns the backend error, so
