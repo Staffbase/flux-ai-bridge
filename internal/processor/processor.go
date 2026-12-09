@@ -27,6 +27,7 @@ import (
 	"regexp"
 	"slices"
 	"sort"
+	"strconv"
 	"strings"
 	"sync"
 	"time"
@@ -90,6 +91,9 @@ type Commenter interface {
 	// clear a stale comment when posting is suppressed on a now-healthy PR.
 	RemoveComment(ctx context.Context, owner, repo, kustomizationNamespace, kustomizationName string, prNumber int) error
 	SetPRLabels(ctx context.Context, owner, repo string, prNumber int, headSHA string, outcome bridgegithub.Outcome) error
+	// LivePRHead reads the PR's current head SHA from GitHub, uncached (empty
+	// when GitHub returns none). The PR lookup is cached and can lag a push.
+	LivePRHead(ctx context.Context, owner, repo string, prNumber int) (string, error)
 }
 
 type Processor struct {
@@ -268,6 +272,7 @@ func (p *Processor) Process(ctx context.Context, event eventv1.Event, sha string
 		return fmt.Errorf("find pr: %w", err)
 	}
 	p.logger.Debug("pr lookup done", "count", len(prs))
+	prs = p.resolveHeadEpochs(ctx, owner, repo, prs)
 
 	// Exact attribution scope. Resolve, from the source-controller artifact Flux
 	// actually built, the set of repo files that feed THIS Kustomization's build
@@ -383,7 +388,7 @@ func (p *Processor) Process(ctx context.Context, event eventv1.Event, sha string
 	// discovers an outage reports it instead of a no-op success.
 	var admissionErr error
 	for _, pr := range targets {
-		isNew, derr := p.dedupe.MarkPRIfNew(event.InvolvedObject.Namespace, event.InvolvedObject.Name, pr.Number, pr.HeadSHA, p.cfg.DedupePRReEvalTTL)
+		isNew, derr := p.dedupe.MarkPRIfNew(event.InvolvedObject.Namespace, event.InvolvedObject.Name, pr.Number, pr.AdmissionKey(), p.cfg.DedupePRReEvalTTL)
 		if derr != nil {
 			admissionErr = derr
 			// Dedup backend unhealthy: fail closed for THIS PR (skip) rather
@@ -406,7 +411,7 @@ func (p *Processor) Process(ctx context.Context, event eventv1.Event, sha string
 		var lastOutcome string
 		var outcomeSeen bool
 		if p.cfg.DedupePRReEvalTTL > 0 && (p.cfg.DedupeReEvalFailedOnly || p.cfg.DedupePRReEvalMax > 0) {
-			lastOutcome, outcomeSeen = p.dedupe.LastPROutcome(event.InvolvedObject.Namespace, event.InvolvedObject.Name, pr.Number, pr.HeadSHA)
+			lastOutcome, outcomeSeen = p.dedupe.LastPROutcome(event.InvolvedObject.Namespace, event.InvolvedObject.Name, pr.Number, pr.AdmissionKey())
 		}
 		// Re-eval-failed-only (default when re-eval is on): an isNew admission
 		// here is either a fresh PR-head or a TTL re-eval. If we analysed THIS
@@ -431,7 +436,7 @@ func (p *Processor) Process(ctx context.Context, event eventv1.Event, sha string
 			p.logger.Info("re-eval skipped: PR-head previously healthy, frozen until a new commit (DEDUPE_REEVAL_FAILED_ONLY)",
 				"owner", owner, "repo", repo, "pr", pr.Number, "head_sha", pr.HeadSHA)
 			metrics.PRsSkipped.WithLabelValues("reeval_skipped_healthy").Inc()
-			p.dedupe.RecordPROutcome(event.InvolvedObject.Namespace, event.InvolvedObject.Name, pr.Number, pr.HeadSHA, lastOutcome, p.outcomeRecordTTL(lastOutcome))
+			p.dedupe.RecordPROutcome(event.InvolvedObject.Namespace, event.InvolvedObject.Name, pr.Number, pr.AdmissionKey(), lastOutcome, p.outcomeRecordTTL(lastOutcome))
 			p.reassertPRLabel(ctx, owner, repo, pr)
 			continue
 		}
@@ -452,7 +457,7 @@ func (p *Processor) Process(ctx context.Context, event eventv1.Event, sha string
 		// there a spent budget persists until eviction or restart. A new
 		// commit (new head SHA) always starts at zero.
 		if p.cfg.DedupePRReEvalMax > 0 && p.cfg.DedupePRReEvalTTL > 0 && outcomeSeen {
-			if n := p.dedupe.PRReEvalCount(event.InvolvedObject.Namespace, event.InvolvedObject.Name, pr.Number, pr.HeadSHA); n >= p.cfg.DedupePRReEvalMax {
+			if n := p.dedupe.PRReEvalCount(event.InvolvedObject.Namespace, event.InvolvedObject.Name, pr.Number, pr.AdmissionKey()); n >= p.cfg.DedupePRReEvalMax {
 				p.logger.Info("re-eval budget spent (DEDUPE_PR_REEVAL_MAX); PR won't trigger analysis but piggybacks on siblings",
 					"owner", owner, "repo", repo, "pr", pr.Number, "head_sha", pr.HeadSHA,
 					"reeval_count", n, "max", p.cfg.DedupePRReEvalMax)
@@ -460,8 +465,8 @@ func (p *Processor) Process(ctx context.Context, event eventv1.Event, sha string
 				// Refresh the counter (its TTL) so exhaustion holds while the
 				// failing streak keeps firing events, and the outcome record so
 				// re-eval detection keeps working.
-				p.dedupe.IncrPRReEval(event.InvolvedObject.Namespace, event.InvolvedObject.Name, pr.Number, pr.HeadSHA, p.reEvalRecordTTL())
-				p.dedupe.RecordPROutcome(event.InvolvedObject.Namespace, event.InvolvedObject.Name, pr.Number, pr.HeadSHA, lastOutcome, p.outcomeRecordTTL(lastOutcome))
+				p.dedupe.IncrPRReEval(event.InvolvedObject.Namespace, event.InvolvedObject.Name, pr.Number, pr.AdmissionKey(), p.reEvalRecordTTL())
+				p.dedupe.RecordPROutcome(event.InvolvedObject.Namespace, event.InvolvedObject.Name, pr.Number, pr.AdmissionKey(), lastOutcome, p.outcomeRecordTTL(lastOutcome))
 				// Without a sibling analysis nothing delivers to this PR, so
 				// re-apply its head's label like the other skip paths do.
 				p.reassertPRLabel(ctx, owner, repo, pr)
@@ -521,9 +526,9 @@ func (p *Processor) Process(ctx context.Context, event eventv1.Event, sha string
 			switch {
 			case keepMark[pr.Number]:
 			case rateLimitCooldown > 0:
-				p.dedupe.ExpirePR(event.InvolvedObject.Namespace, event.InvolvedObject.Name, pr.Number, pr.HeadSHA, rateLimitCooldown)
+				p.dedupe.ExpirePR(event.InvolvedObject.Namespace, event.InvolvedObject.Name, pr.Number, pr.AdmissionKey(), rateLimitCooldown)
 			default:
-				p.dedupe.ForgetPR(event.InvolvedObject.Namespace, event.InvolvedObject.Name, pr.Number, pr.HeadSHA)
+				p.dedupe.ForgetPR(event.InvolvedObject.Namespace, event.InvolvedObject.Name, pr.Number, pr.AdmissionKey())
 			}
 		}
 	}()
@@ -1102,14 +1107,14 @@ func (p *Processor) deliver(ctx context.Context, d prDelivery, prs []bridgegithu
 				// commit. A record of its own lets the re-eval retry the LLM.
 				recorded = outcomeRecordSuccessNoLLM
 			}
-			p.dedupe.RecordPROutcome(d.ns, d.name, pr.Number, pr.HeadSHA, recorded, p.outcomeRecordTTL(recorded))
+			p.dedupe.RecordPROutcome(d.ns, d.name, pr.Number, pr.AdmissionKey(), recorded, p.outcomeRecordTTL(recorded))
 		}
 		// Budget accounting happens AFTER the analysis, and only for re-evals
 		// that concluded failed/warning: a healthy re-eval is the recovery the
 		// re-eval exists to catch (and flips the head back to cost-free
 		// failed-only skips), so it never burns budget.
 		if d.wasReEval[pr.Number] && d.outcome != bridgegithub.OutcomeSuccess && p.cfg.DedupePRReEvalMax > 0 {
-			p.dedupe.IncrPRReEval(d.ns, d.name, pr.Number, pr.HeadSHA, p.reEvalRecordTTL())
+			p.dedupe.IncrPRReEval(d.ns, d.name, pr.Number, pr.AdmissionKey(), p.reEvalRecordTTL())
 		}
 	}
 	return labelCooldown, nil
@@ -1265,6 +1270,71 @@ func (p *Processor) reconcileLabels(ctx context.Context, owner, repo, scope, hea
 		return nil
 	}
 	return err
+}
+
+// resolveHeadEpochs sets the epoch of each open PR's head visit and drops PRs
+// whose looked-up head isn't the PR's live head.
+//
+// A PR is analysed once per head, but a PR can return to a head it had left (a
+// force-push back). The code is the same, but the cluster isn't: the deploy
+// rolled back to that head, and the rollback can fail on its own. So each
+// visit gets its own epoch, and the dedupe records (admission mark, outcome
+// record, re-eval budget) are keyed by head plus epoch (PRInfo.AdmissionKey):
+// a returning head is analysed again for every Kustomization, and its earlier
+// scope outcomes are cleared, so the label is held at flux-warning until all
+// of them report again.
+//
+// The PR lookup is cached and can name a head the PR has left, which would
+// read as a return. So a head that differs from the one recorded for the PR
+// counts only once GitHub confirms it as the live head (one uncached read per
+// such event). A lookup GitHub contradicts is stale: the PR is dropped from
+// this event, whose analysis would describe a head the PR doesn't carry; the
+// events of the live head report it. A head's first recorded visit keeps an
+// empty epoch, so the bridge's existing records still apply after an upgrade.
+//
+// A dedupe backend error keeps the PR with an empty epoch: admission reads the
+// same backend, fails closed and reports the outage. An error reading the live
+// head drops the PR from this event; a later event retries.
+func (p *Processor) resolveHeadEpochs(ctx context.Context, owner, repo string, prs []bridgegithub.PRInfo) []bridgegithub.PRInfo {
+	out := make([]bridgegithub.PRInfo, 0, len(prs))
+	for _, pr := range prs {
+		if pr.State != "open" || pr.HeadSHA == "" {
+			out = append(out, pr)
+			continue
+		}
+		head, epoch, known, err := p.dedupe.PRHeadEpoch(owner, repo, pr.Number)
+		switch {
+		case err != nil:
+			// Admission (MarkPRIfNew) reads the same backend: it fails closed
+			// and reports the outage, so leave the PR to it.
+			p.logger.Warn("PR head visit unreadable; leaving the PR to admission",
+				"owner", owner, "repo", repo, "pr", pr.Number, "head_sha", pr.HeadSHA, "error", err.Error())
+		case !known:
+			p.dedupe.SetPRHeadEpoch(owner, repo, pr.Number, pr.HeadSHA, "", 0)
+		case strings.EqualFold(head, pr.HeadSHA):
+			pr.Epoch = epoch
+		default:
+			live, lerr := p.commenter.LivePRHead(ctx, owner, repo, pr.Number)
+			if lerr != nil {
+				p.logger.Warn("skipping PR: its live head can't be read to confirm a head change",
+					"owner", owner, "repo", repo, "pr", pr.Number, "head_sha", pr.HeadSHA, "error", lerr.Error())
+				continue
+			}
+			if live != "" && !strings.EqualFold(live, pr.HeadSHA) {
+				p.logger.Info("skipping PR: the PR lookup is stale, the PR head moved on",
+					"owner", owner, "repo", repo, "pr", pr.Number, "head_sha", pr.HeadSHA, "live_head", live)
+				metrics.PRsSkipped.WithLabelValues("stale_head").Inc()
+				continue
+			}
+			pr.Epoch = strconv.FormatInt(time.Now().UnixNano(), 36)
+			p.dedupe.SetPRHeadEpoch(owner, repo, pr.Number, pr.HeadSHA, pr.Epoch, 0)
+			p.dedupe.ClearScopeOutcomes(owner, repo, pr.Number, pr.HeadSHA)
+			p.logger.Info("PR head changed; this visit to the head is analysed afresh",
+				"owner", owner, "repo", repo, "pr", pr.Number, "head_sha", pr.HeadSHA, "previous_head", head, "epoch", pr.Epoch)
+		}
+		out = append(out, pr)
+	}
+	return out
 }
 
 // reassertPRLabel rewrites the PR's label from the outcomes already recorded
@@ -1571,7 +1641,7 @@ func (p *Processor) filterPRs(ctx context.Context, owner, repo, ns, name, revisi
 			// Verified as this Kustomization's removal at this head earlier
 			// (the ✅ "being removed" report): stay attributed, so a later
 			// failure — a finalizer that can't clean up — replaces that ✅.
-			if last, ok := p.dedupe.LastPROutcome(ns, name, pr.Number, pr.HeadSHA); ok && last == outcomeRecordSelfRemoval {
+			if last, ok := p.dedupe.LastPROutcome(ns, name, pr.Number, pr.AdmissionKey()); ok && last == outcomeRecordSelfRemoval {
 				matched = true
 			}
 		}

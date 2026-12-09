@@ -46,6 +46,7 @@ package dedupe
 import (
 	"log/slog"
 	"strconv"
+	"strings"
 	"sync"
 	"time"
 
@@ -555,6 +556,80 @@ func (c *Cache) AddPRScope(owner, repo string, pr int, scope string, ttl time.Du
 	if err := c.setPRScope(owner, repo, pr, scope, rosterListed, ttl); err != nil {
 		slog.Default().Warn("dedupe: redis HSET label-state failed (best-effort)",
 			"key", rosterKey(owner, repo, pr), "scope", scope, "error", err.Error())
+	}
+}
+
+// headEpochKey holds the PR head the bridge last confirmed as live, and the
+// epoch of that visit (see PRHeadEpoch).
+func headEpochKey(owner, repo string, pr int) string {
+	return owner + "/" + repo + ":pr" + strconv.Itoa(pr) + ":head"
+}
+
+// PRHeadEpoch returns the PR head the bridge last confirmed as live and that
+// visit's epoch; ok is false when none is recorded. The epoch tells apart
+// visits to the same head, so a PR that returns to a head it had left (a
+// force-push back) has that visit analysed afresh. The error is the backend's,
+// so the caller can fail closed.
+func (c *Cache) PRHeadEpoch(owner, repo string, pr int) (head, epoch string, ok bool, err error) {
+	if c == nil || c.s == nil {
+		return "", "", false, nil
+	}
+	key := headEpochKey(owner, repo, pr)
+	var m map[string]string
+	if r, isRedis := c.s.(*redisStore); isRedis {
+		if m, err = r.hgetall(key); err != nil {
+			return "", "", false, err
+		}
+	} else {
+		c.mu.Lock()
+		if c.labels != nil {
+			m, _ = c.labels.Get(key)
+		}
+		c.mu.Unlock()
+	}
+	v, ok := m["v"]
+	if !ok {
+		return "", "", false, nil
+	}
+	head, epoch, _ = strings.Cut(v, "|")
+	return head, epoch, true, nil
+}
+
+// SetPRHeadEpoch records head as the PR's live head, visited in epoch.
+// Best-effort: a lost write only means the next event confirms the head again.
+func (c *Cache) SetPRHeadEpoch(owner, repo string, pr int, head, epoch string, ttl time.Duration) {
+	if c == nil || c.s == nil {
+		return
+	}
+	key := headEpochKey(owner, repo, pr)
+	if r, ok := c.s.(*redisStore); ok {
+		if err := r.hset(key, "v", head+"|"+epoch, ttl); err != nil {
+			slog.Default().Warn("dedupe: redis HSET head epoch failed (best-effort)", "key", key, "error", err.Error())
+		}
+		return
+	}
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if c.labels != nil {
+		c.labels.Add(key, map[string]string{"v": head + "|" + epoch})
+	}
+}
+
+// ClearScopeOutcomes drops every scope outcome recorded for a PR head, so a
+// new visit to the head is labelled only from its own analyses. Best-effort.
+func (c *Cache) ClearScopeOutcomes(owner, repo string, pr int, headSHA string) {
+	if c == nil || c.s == nil {
+		return
+	}
+	key := labelStateKey(owner, repo, pr, headSHA)
+	if r, ok := c.s.(*redisStore); ok {
+		r.delLabelState(key)
+		return
+	}
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if c.labels != nil {
+		c.labels.Remove(key)
 	}
 }
 

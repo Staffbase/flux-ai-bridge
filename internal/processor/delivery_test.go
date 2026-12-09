@@ -465,6 +465,9 @@ func TestProcess_DeScope_FailedOutcomeRemovalKeepsMarker(t *testing.T) {
 
 			mr.Del(outcomes)
 			fc.prHeadSHA = retryHead
+			// Outcomes for a head exist only once the bridge has seen it as the
+			// PR's head (a head change clears them): record that first.
+			cache.SetPRHeadEpoch(owner, repo, pr, retryHead, "", 0)
 			cache.PutScopeOutcome(owner, repo, pr, retryHead, "default/apps", string(bridgegithub.OutcomeSuccess), time.Hour)
 			cache.PutScopeOutcome(owner, repo, pr, retryHead, "default/other", string(bridgegithub.OutcomeFailure), time.Hour)
 			before := len(fc.labelCalls)

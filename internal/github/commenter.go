@@ -621,6 +621,19 @@ type PRInfo struct {
 	// can be diffed against the head version. Empty when the API didn't
 	// surface a base.
 	BaseSHA string
+	// Epoch tells apart visits to the same head: the processor sets it when
+	// the PR returns to a head it had left (a force-push back), so that visit
+	// is analysed afresh. Empty for a head's first visit. Not cached.
+	Epoch string `json:"-"`
+}
+
+// AdmissionKey is the head identity the dedupe records of this PR are keyed
+// by: the head SHA, plus the epoch when the PR returned to the head.
+func (pr PRInfo) AdmissionKey() string {
+	if pr.Epoch == "" {
+		return pr.HeadSHA
+	}
+	return pr.HeadSHA + "@" + pr.Epoch
 }
 
 // defaultParentWalkDepth caps the parent chain when no override is set.
@@ -1900,12 +1913,11 @@ func (c *Commenter) SetPRLabels(ctx context.Context, owner, repo string, prNumbe
 	metrics.FetchCacheMisses.WithLabelValues("pr_outcome").Inc()
 
 	if headSHA != "" {
-		pr, resp, err := c.client.PullRequests.Get(ctx, owner, repo, prNumber)
-		recordRateLimit(resp, err)
+		live, err := c.LivePRHead(ctx, owner, repo, prNumber)
 		if err != nil {
 			return fmt.Errorf("read PR head before the label write: %w", err)
 		}
-		if live := pr.GetHead().GetSHA(); live != "" && !strings.EqualFold(live, headSHA) {
+		if live != "" && !strings.EqualFold(live, headSHA) {
 			return fmt.Errorf("%w: labels computed for %s, PR head is %s", ErrPRHeadMoved, headSHA, live)
 		}
 	}
@@ -2091,6 +2103,18 @@ const prLabelLockTTL = 30 * time.Second
 // replicas, next to the PR's outcome record.
 func prLabelLockKey(owner, repo string, prNumber int) string {
 	return prOutcomeCacheKey(owner, repo, prNumber) + ":lock"
+}
+
+// LivePRHead reads the PR's current head SHA from GitHub, uncached: the PR
+// lookup behind PRInfo.HeadSHA is cached and can name a head the PR has left.
+// Empty when GitHub returns no head.
+func (c *Commenter) LivePRHead(ctx context.Context, owner, repo string, prNumber int) (string, error) {
+	pr, resp, err := c.client.PullRequests.Get(ctx, owner, repo, prNumber)
+	recordRateLimit(resp, err)
+	if err != nil {
+		return "", err
+	}
+	return pr.GetHead().GetSHA(), nil
 }
 
 // prLabelCooldownKey holds the end of a PR's label cooldown after a GitHub

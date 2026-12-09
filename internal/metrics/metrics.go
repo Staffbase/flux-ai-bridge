@@ -92,6 +92,9 @@ var (
 	//     reeval_exhausted       — TTL re-eval admitted the PR-head but it has
 	//                              already been re-evaluated DEDUPE_PR_REEVAL_MAX
 	//                              times, so its budget is spent
+	//     stale_head             — the cached PR lookup named a head GitHub no
+	//                              longer reports as the PR's head, so the PR is
+	//                              skipped for this event
 	//     build_scope_unavailable — the Kustomization's exact build file set
 	//                              couldn't be resolved from the source artifact
 	//                              for this revision, so present-file PRs aren't

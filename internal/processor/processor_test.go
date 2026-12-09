@@ -1081,6 +1081,139 @@ func TestProcess_PRLabel_ExhaustedReEvalReassertsItsLabel(t *testing.T) {
 	}
 }
 
+// A force-push back to an analysed head is a new deploy (the cluster rolls
+// back to it), so that visit is analysed afresh, also when the head was
+// frozen healthy. Its earlier scope outcomes are cleared: the label is held at
+// flux-warning until every Kustomization reported for this visit, then green.
+func TestProcess_ForcePushBackReanalysesTheHead(t *testing.T) {
+	cases := []struct {
+		name string
+		cfg  func(*config.Config)
+		wait time.Duration
+	}{
+		{name: "re-eval off", cfg: func(*config.Config) {}},
+		{
+			name: "frozen healthy (failed-only re-eval)",
+			cfg: func(c *config.Config) {
+				c.DedupePRReEvalTTL = time.Millisecond
+				c.DedupeReEvalFailedOnly = true
+			},
+			wait: 3 * time.Millisecond,
+		},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			mcpMock := &fakeMCPClient{
+				data:      []byte(kustomizationOneInventoryEntry),
+				resources: map[string][]byte{"v1|ConfigMap|any|default": []byte(healthyConfigMapYAML)},
+			}
+			commenterMock := &fakeCommenter{prNumber: 42, prState: "open", prHeadSHA: "h1"}
+			cfg := &config.Config{
+				GitHubRepo: "owner/repo", LLMProvider: "none", PRLabelEnabled: true, CommentOnSuccess: true,
+				ReadinessPollInterval: time.Millisecond, ReadinessPollTimeout: 10 * time.Millisecond,
+			}
+			tc.cfg(cfg)
+			proc := New(cfg, mcpMock, readiness.NewChecker(mcpMock), nil, commenterMock, nil, dedupe.NewNoExpiry(16), slog.Default())
+			ctx := context.Background()
+			event := eventv1.Event{
+				InvolvedObject: corev1.ObjectReference{Kind: "Kustomization", Name: "apps", Namespace: "default"},
+				Severity:       eventv1.EventSeverityInfo,
+				Reason:         "ReconciliationSucceeded",
+			}
+			process := func(head string) {
+				t.Helper()
+				commenterMock.prHeadSHA = head
+				time.Sleep(tc.wait)
+				if err := proc.Process(ctx, event, "srcrev"); err != nil {
+					t.Fatalf("Process %s: %v", head, err)
+				}
+			}
+
+			// h1: apps and web green.
+			process("h1")
+			if err := proc.reconcileLabels(ctx, "owner", "repo", "default/web", "h1", 42, bridgegithub.OutcomeSuccess); err != nil {
+				t.Fatalf("reconcileLabels web@h1: %v", err)
+			}
+			process("h2")
+			posts := len(commenterMock.posts)
+
+			// Force-push back to h1: analysed again.
+			process("h1")
+			if len(commenterMock.posts) != posts+1 {
+				t.Fatalf("a force-push back must re-analyse the head; posts %d → %d", posts, len(commenterMock.posts))
+			}
+			last := func() labelCall { return commenterMock.labelCalls[len(commenterMock.labelCalls)-1] }
+			if l := last(); l.HeadSHA != "h1" || l.Outcome != bridgegithub.OutcomeWarning {
+				t.Fatalf("label after the re-analysis = %+v, want flux-warning on h1 until web reports again", l)
+			}
+			if err := proc.reconcileLabels(ctx, "owner", "repo", "default/web", "h1", 42, bridgegithub.OutcomeSuccess); err != nil {
+				t.Fatalf("reconcileLabels web@h1 again: %v", err)
+			}
+			if l := last(); l.HeadSHA != "h1" || l.Outcome != bridgegithub.OutcomeSuccess {
+				t.Fatalf("label once every scope reported = %+v, want flux-success on h1", l)
+			}
+
+			// Later events of the same visit are deduped as usual.
+			process("h1")
+			if len(commenterMock.posts) != posts+1 {
+				t.Errorf("the same visit must not be re-analysed; posts = %d, want %d", len(commenterMock.posts), posts+1)
+			}
+		})
+	}
+}
+
+// A cached PR lookup can name a head the PR has left. Confirmed against
+// GitHub, such a lookup is stale and the PR is skipped for the event: neither
+// a return to the old head nor an analysis that describes a head the PR
+// doesn't carry. An unchanged head costs no GitHub read.
+func TestProcess_StaleLookupSkipsThePR(t *testing.T) {
+	mcpMock := &fakeMCPClient{
+		data:      []byte(kustomizationOneInventoryEntry),
+		resources: map[string][]byte{"v1|ConfigMap|any|default": []byte(healthyConfigMapYAML)},
+	}
+	commenterMock := &fakeCommenter{prNumber: 42, prState: "open", prHeadSHA: "h2"}
+	cfg := &config.Config{
+		GitHubRepo: "owner/repo", LLMProvider: "none", PRLabelEnabled: true, CommentOnSuccess: true,
+		ReadinessPollInterval: time.Millisecond, ReadinessPollTimeout: 10 * time.Millisecond,
+	}
+	proc := New(cfg, mcpMock, readiness.NewChecker(mcpMock), nil, commenterMock, nil, dedupe.NewNoExpiry(16), slog.Default())
+	ctx := context.Background()
+	event := eventv1.Event{
+		InvolvedObject: corev1.ObjectReference{Kind: "Kustomization", Name: "apps", Namespace: "default"},
+		Severity:       eventv1.EventSeverityInfo,
+		Reason:         "ReconciliationSucceeded",
+	}
+	if err := proc.Process(ctx, event, "srcrev"); err != nil {
+		t.Fatalf("Process h2: %v", err)
+	}
+	if err := proc.Process(ctx, event, "srcrev"); err != nil {
+		t.Fatalf("Process h2 again: %v", err)
+	}
+	if commenterMock.liveHeadCalls != 0 {
+		t.Errorf("an unchanged head read GitHub %d times, want 0", commenterMock.liveHeadCalls)
+	}
+	posts, labels := len(commenterMock.posts), len(commenterMock.labelCalls)
+
+	// A stale lookup names h1, but the PR is still on h2.
+	commenterMock.prHeadSHA, commenterMock.liveHeadSHA = "h1", "h2"
+	if err := proc.Process(ctx, event, "srcrev"); err != nil {
+		t.Fatalf("Process with a stale lookup: %v", err)
+	}
+	if len(commenterMock.posts) != posts || len(commenterMock.labelCalls) != labels {
+		t.Fatalf("a stale lookup must skip the PR; posts %d → %d, label calls %d → %d",
+			posts, len(commenterMock.posts), labels, len(commenterMock.labelCalls))
+	}
+
+	// The fresh lookup finds h2 still recorded: deduped, not a return.
+	commenterMock.prHeadSHA, commenterMock.liveHeadSHA = "h2", ""
+	if err := proc.Process(ctx, event, "srcrev"); err != nil {
+		t.Fatalf("Process h2 after the stale lookup: %v", err)
+	}
+	if len(commenterMock.posts) != posts {
+		t.Errorf("the recorded head must stay deduped after a stale lookup; posts %d → %d", posts, len(commenterMock.posts))
+	}
+}
+
 // A skipped head with no recorded outcome (its analysis hasn't delivered, or
 // the records expired) must not touch the labels: there is nothing to
 // aggregate, and an empty aggregate would clear them.
@@ -2180,6 +2313,25 @@ type fakeCommenter struct {
 
 	// findCalls counts FindPRsForCommit calls (the first GitHub lookup).
 	findCalls int
+
+	// liveHeadSHA is the head LivePRHead reports. Empty: the looked-up head
+	// (prHeadSHA, or the PR's HeadSHA in multi-PR mode), so the lookup is
+	// never stale unless a test says so. liveHeadCalls counts the reads.
+	liveHeadSHA   string
+	liveHeadCalls int
+}
+
+func (f *fakeCommenter) LivePRHead(_ context.Context, _, _ string, prNumber int) (string, error) {
+	f.liveHeadCalls++
+	if f.liveHeadSHA != "" {
+		return f.liveHeadSHA, nil
+	}
+	for _, pr := range f.prs {
+		if pr.Number == prNumber {
+			return pr.HeadSHA, nil
+		}
+	}
+	return f.prHeadSHA, nil
 }
 
 type labelCall struct {

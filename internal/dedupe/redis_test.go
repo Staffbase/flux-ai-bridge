@@ -616,3 +616,32 @@ func TestRedis_ReadPRScopesSurfacesReadError(t *testing.T) {
 		t.Fatalf("PRScopes during an outage = %v, want empty (best-effort)", got)
 	}
 }
+
+// A PR's head visit (head + epoch) and the clearing of a head's scope outcomes
+// behave the same on both backends: nothing recorded at first, the latest
+// visit wins, and clearing drops only that head's outcomes.
+func TestPRHeadEpoch_RoundTrip(t *testing.T) {
+	redisCache, _ := newRedis(t)
+	for name, c := range map[string]*dedupe.Cache{"memory": dedupe.NewNoExpiry(16), "redis": redisCache} {
+		t.Run(name, func(t *testing.T) {
+			if _, _, ok, err := c.PRHeadEpoch("o", "r", 42); ok || err != nil {
+				t.Fatalf("PRHeadEpoch before any visit = (ok %v, err %v), want nothing recorded", ok, err)
+			}
+			c.SetPRHeadEpoch("o", "r", 42, "h1", "", 0)
+			c.SetPRHeadEpoch("o", "r", 42, "h2", "e1", 0)
+			if head, epoch, ok, err := c.PRHeadEpoch("o", "r", 42); !ok || err != nil || head != "h2" || epoch != "e1" {
+				t.Fatalf("PRHeadEpoch = (%q, %q, %v, %v), want the latest visit (h2, e1)", head, epoch, ok, err)
+			}
+
+			c.PutScopeOutcome("o", "r", 42, "h1", "ns/k1", "success", 0)
+			c.PutScopeOutcome("o", "r", 42, "h2", "ns/k1", "failure", 0)
+			c.ClearScopeOutcomes("o", "r", 42, "h1")
+			if got := c.ScopeOutcomes("o", "r", 42, "h1"); len(got) != 0 {
+				t.Errorf("h1 outcomes after the clear = %v, want none", got)
+			}
+			if got := c.ScopeOutcomes("o", "r", 42, "h2"); got["ns/k1"] != "failure" {
+				t.Errorf("h2 outcomes after clearing h1 = %v, want them kept", got)
+			}
+		})
+	}
+}

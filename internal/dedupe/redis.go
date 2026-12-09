@@ -285,6 +285,16 @@ func (r *redisStore) expireLabelState(key string, ttl time.Duration) {
 	}
 }
 
+// delLabelState deletes a label-state key. Best-effort.
+func (r *redisStore) delLabelState(key string) {
+	ctx, cancel := r.ctx()
+	defer cancel()
+	if err := r.client.Del(ctx, r.labelKeyOf(key)).Err(); err != nil {
+		slog.Default().Warn("dedupe: redis DEL label-state failed (best-effort)",
+			"key", key, "error", err.Error())
+	}
+}
+
 func (r *redisStore) hdelScopeOutcome(key, field string) (bool, error) {
 	ctx, cancel := r.ctx()
 	defer cancel()
