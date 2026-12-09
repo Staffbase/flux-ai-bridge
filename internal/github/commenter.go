@@ -1853,17 +1853,9 @@ func (c *Commenter) SetPRLabels(ctx context.Context, owner, repo string, prNumbe
 	}
 
 	cooldownKey := prLabelCooldownKey(owner, repo, prNumber)
-	if until, cooling := c.cache.Get(ctx, cooldownKey); cooling {
-		if t, perr := time.Parse(time.RFC3339Nano, string(until)); perr == nil && time.Now().Before(t) {
-			return &PRLabelCooldownError{Remaining: time.Until(t)}
-		}
+	if cerr := c.labelCooldown(ctx, cooldownKey); cerr != nil {
+		return cerr
 	}
-	cooldownCtx := ctx // ctx gets a deadline below; the cooldown write must outlive it
-	defer func() {
-		if d := RateLimitCooldown(err); d > 0 && !errors.As(err, new(*PRLabelCooldownError)) {
-			c.cache.Put(cooldownCtx, cooldownKey, []byte(time.Now().Add(d).Format(time.RFC3339Nano)), d)
-		}
-	}()
 
 	// The mutex above serializes this replica only. The label lock serializes
 	// the replicas sharing the Redis/Valkey cache (the in-memory backend grants
@@ -1882,12 +1874,23 @@ func (c *Commenter) SetPRLabels(ctx context.Context, owner, repo string, prNumbe
 		return ErrPRLabelsLocked
 	default:
 		defer release()
+		// Registered after release, so it runs first: a rate limit's cooldown
+		// is stored before another replica can take the lock and call GitHub.
+		cooldownCtx := ctx // ctx gets a deadline below; the cooldown write must outlive it
+		defer func() {
+			if d := RateLimitCooldown(err); d > 0 && !errors.As(err, new(*PRLabelCooldownError)) {
+				c.cache.Put(cooldownCtx, cooldownKey, []byte(time.Now().Add(d).Format(time.RFC3339Nano)), d)
+			}
+		}()
 		// Re-read under the lock: the replica that held it may have just
-		// written this very outcome.
+		// written this very outcome, or started a cooldown.
 		cached, hit = c.cache.Get(ctx, cacheKey)
 		if hit && string(cached) == record {
 			metrics.FetchCacheHits.WithLabelValues("pr_outcome").Inc()
 			return nil
+		}
+		if cerr := c.labelCooldown(ctx, cooldownKey); cerr != nil {
+			return cerr
 		}
 	}
 	// Keep the writes inside the lock's TTL, so the lock can't lapse while
@@ -2094,6 +2097,19 @@ func prLabelLockKey(owner, repo string, prNumber int) string {
 // rate limit (see SetPRLabels).
 func prLabelCooldownKey(owner, repo string, prNumber int) string {
 	return prOutcomeCacheKey(owner, repo, prNumber) + ":cooldown"
+}
+
+// labelCooldown returns a PRLabelCooldownError while the cooldown stored under
+// key runs, nil otherwise.
+func (c *Commenter) labelCooldown(ctx context.Context, key string) error {
+	until, cooling := c.cache.Get(ctx, key)
+	if !cooling {
+		return nil
+	}
+	if t, err := time.Parse(time.RFC3339Nano, string(until)); err == nil && time.Now().Before(t) {
+		return &PRLabelCooldownError{Remaining: time.Until(t)}
+	}
+	return nil
 }
 
 // prOutcomeCacheKey is the cache key for "the outcome this bridge last

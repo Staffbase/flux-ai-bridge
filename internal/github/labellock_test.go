@@ -20,6 +20,7 @@ import (
 	"errors"
 	"net/http"
 	"strconv"
+	"strings"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -225,6 +226,73 @@ func TestSetPRLabels_RateLimitCoolsDownEveryReplica(t *testing.T) {
 	}
 	if n := calls.Load(); n != 0 {
 		t.Errorf("GitHub calls during the cooldown = %d, want 0", n)
+	}
+}
+
+// orderCache logs the cooldown write and the label lock's release, and runs
+// onLock when the lock is granted.
+type orderCache struct {
+	fetchcache.Cache
+	log    *[]string
+	onLock func()
+}
+
+func (o orderCache) Put(ctx context.Context, key string, value []byte, ttl time.Duration) {
+	if strings.HasSuffix(key, ":cooldown") {
+		*o.log = append(*o.log, "cooldown")
+	}
+	o.Cache.Put(ctx, key, value, ttl)
+}
+
+func (o orderCache) TryLock(ctx context.Context, key string, ttl time.Duration) (func(), bool, error) {
+	release, ok, err := o.Cache.TryLock(ctx, key, ttl)
+	if ok && o.onLock != nil {
+		o.onLock()
+	}
+	return func() { *o.log = append(*o.log, "release"); release() }, ok, err
+}
+
+// The cooldown must be stored while the label lock is still held: stored after
+// the release, another replica could take the lock in between and call GitHub
+// before the cooldown exists.
+func TestSetPRLabels_CooldownStoredBeforeTheLockIsReleased(t *testing.T) {
+	limited := http.NewServeMux()
+	limited.HandleFunc("/api/v3/repos/owner/repo/issues/42/labels", func(w http.ResponseWriter, _ *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		w.Header().Set("X-RateLimit-Limit", "5000")
+		w.Header().Set("X-RateLimit-Remaining", "0")
+		w.Header().Set("X-RateLimit-Reset", strconv.FormatInt(time.Now().Add(10*time.Minute).Unix(), 10))
+		w.WriteHeader(http.StatusForbidden)
+		_ = json.NewEncoder(w).Encode(map[string]any{"message": "API rate limit exceeded"})
+	})
+	var log []string
+	c := newCommenterWithOptions(t, limited, bridgegithub.Options{Cache: orderCache{Cache: fetchcache.NewLRU(64), log: &log}})
+	if err := c.SetPRLabels(context.Background(), "owner", "repo", 42, "h1", bridgegithub.OutcomeFailure); bridgegithub.RateLimitCooldown(err) == 0 {
+		t.Fatalf("rate-limited label write: err = %v, want a rate-limit error", err)
+	}
+	if strings.Join(log, ",") != "cooldown,release" {
+		t.Fatalf("order = %v, want the cooldown stored before the lock is released", log)
+	}
+}
+
+// A cooldown another replica stores after this reconcile's first check, but
+// before it gets the lock, must still stop it: the check runs again under the
+// lock.
+func TestSetPRLabels_CooldownRecheckedUnderTheLock(t *testing.T) {
+	var calls atomic.Int32
+	store := fetchcache.NewLRU(64)
+	var log []string
+	ctx := context.Background()
+	cache := orderCache{Cache: store, log: &log, onLock: func() {
+		store.Put(ctx, "pr-outcome:owner/repo/42:cooldown", []byte(time.Now().Add(5*time.Minute).Format(time.RFC3339Nano)), 5*time.Minute)
+	}}
+	c := newCommenterWithOptions(t, labelCallMux(&calls, nil), bridgegithub.Options{Cache: cache})
+	err := c.SetPRLabels(ctx, "owner", "repo", 42, "h1", bridgegithub.OutcomeSuccess)
+	if !errors.As(err, new(*bridgegithub.PRLabelCooldownError)) {
+		t.Fatalf("err = %v, want PRLabelCooldownError from the check under the lock", err)
+	}
+	if n := calls.Load(); n != 0 {
+		t.Errorf("GitHub label calls despite the cooldown = %d, want 0", n)
 	}
 }
 

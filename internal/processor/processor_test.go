@@ -1104,6 +1104,36 @@ func TestReconcileLabels_HeadMovedIsNotAFailure(t *testing.T) {
 	}
 }
 
+// A de-scope whose label write finds the PR head moved changed no label, so it
+// must keep its pending marker: dropped, a live head that no longer touches
+// the scope would never clear the old label. Once a write goes through, the
+// de-scope completes.
+func TestDescopeLabel_HeadMovedKeepsTheRetryMarker(t *testing.T) {
+	commenterMock := &fakeCommenter{}
+	proc := New(&config.Config{PRLabelEnabled: true}, nil, nil, nil, commenterMock, nil, dedupe.NewNoExpiry(16), slog.Default())
+	ctx := context.Background()
+	pr := bridgegithub.PRInfo{Number: 42, HeadSHA: "h1"}
+	if err := proc.reconcileLabels(ctx, "owner", "repo", "default/apps", "h1", 42, bridgegithub.OutcomeFailure); err != nil {
+		t.Fatalf("reconcileLabels: %v", err)
+	}
+
+	commenterMock.labelErr = fmt.Errorf("%w: labels computed for h1, PR head is h2", bridgegithub.ErrPRHeadMoved)
+	proc.descopeLabel(ctx, "owner", "repo", pr, "default/apps")
+	listed, descoping, err := proc.dedupe.ReadPRScopeState("owner", "repo", 42, "default/apps")
+	if err != nil {
+		t.Fatalf("ReadPRScopeState: %v", err)
+	}
+	if !listed && !descoping {
+		t.Fatal("de-scope dropped its marker although the moved head changed no label")
+	}
+
+	commenterMock.labelErr = nil
+	proc.descopeLabel(ctx, "owner", "repo", pr, "default/apps")
+	if listed, descoping, _ := proc.dedupe.ReadPRScopeState("owner", "repo", 42, "default/apps"); listed || descoping {
+		t.Errorf("de-scope not completed once the label write went through (listed %v, descoping %v)", listed, descoping)
+	}
+}
+
 // TestProcess_TablesPrecedeLLMNarrative pins the design contract: the
 // bridge stamps the kstatus tables on TOP of the comment (matching the
 // no-LLM body), and the LLM's narrative is appended BELOW them. Tables on

@@ -1243,7 +1243,13 @@ func (p *Processor) reconcileLabels(ctx context.Context, owner, repo, scope, hea
 	// Add this Kustomization to the PR's head-independent roster, so a later head
 	// (a new push) knows this scope is expected before declaring success.
 	p.dedupe.AddPRScope(owner, repo, prNumber, scope, labelStateTTL)
-	return p.applyPRLabel(ctx, owner, repo, prNumber, headSHA, outcome)
+	err := p.applyPRLabel(ctx, owner, repo, prNumber, headSHA, outcome)
+	if errors.Is(err, bridgegithub.ErrPRHeadMoved) {
+		// This head's outcome is recorded; the label belongs to the head the
+		// PR moved to, whose own events write it. Nothing to retry here.
+		return nil
+	}
+	return err
 }
 
 // reassertPRLabel rewrites the PR's label from the outcomes already recorded
@@ -1383,12 +1389,14 @@ func (p *Processor) prLabelAggregate(owner, repo string, prNumber int, headSHA s
 func (p *Processor) writePRLabels(ctx context.Context, owner, repo string, prNumber int, headSHA string, agg bridgegithub.Outcome) error {
 	if err := p.commenter.SetPRLabels(ctx, owner, repo, prNumber, headSHA, agg); err != nil {
 		// The PR moved to another head since its (cached) lookup: this
-		// aggregate describes a commit the PR no longer carries, so nothing is
-		// written and nothing needs a retry. The current head's events label it.
+		// aggregate describes a commit the PR no longer carries, so nothing was
+		// written. Returned, not swallowed: delivery treats it as done (see
+		// reconcileLabels), but a de-scope must keep its retry marker, since
+		// no label changed.
 		if errors.Is(err, bridgegithub.ErrPRHeadMoved) {
 			p.logger.Info("PR label not written: the PR head moved past the analysed commit",
 				"owner", owner, "repo", repo, "pr", prNumber, "head_sha", headSHA, "aggregate", string(agg), "detail", err.Error())
-			return nil
+			return err
 		}
 		// Another replica is reconciling this PR's labels, or an earlier write
 		// hit a rate limit whose cooldown runs: expected, and the returned error
