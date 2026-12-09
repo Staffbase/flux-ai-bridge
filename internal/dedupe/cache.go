@@ -119,6 +119,11 @@ type Cache struct {
 	visits *lru.Cache[string, string]
 	// lostVisits counts visits the visits LRU evicted; see FirstVisitEpoch.
 	lostVisits atomic.Uint64
+	// headVisits holds, per PR and head, the epoch of the head's latest visit
+	// (see HeadLastEpoch). Its own LRU, so it can't evict visits; a lost entry
+	// only means a return re-lists fewer Kustomizations. nil for the
+	// Redis-backed Cache (a field of the visit HASH) and the disabled Cache.
+	headVisits *lru.Cache[string, string]
 	// cooldowns holds, per admission mark, the time an ExpirePR cooldown lapses
 	// — the in-memory stand-in for a Redis key expiry. nil for the Redis-backed
 	// Cache (EXPIRE) and the disabled Cache.
@@ -159,6 +164,7 @@ func New(ttl time.Duration, capacity int) *Cache {
 	cooldowns, _ := lru.New[Key, time.Time](capacity)
 	c := &Cache{s: expirable.NewLRU[Key, time.Time](capacity, nil, ttl), outcomes: outcomes, labels: labels, reevals: reevals, cooldowns: cooldowns}
 	c.visits = c.newVisits(capacity)
+	c.headVisits, _ = lru.New[string, string](capacity)
 	return c
 }
 
@@ -179,6 +185,7 @@ func NewNoExpiry(capacity int) *Cache {
 	cooldowns, _ := lru.New[Key, time.Time](capacity)
 	cache := &Cache{s: c, outcomes: outcomes, labels: labels, reevals: reevals, cooldowns: cooldowns}
 	cache.visits = cache.newVisits(capacity)
+	cache.headVisits, _ = lru.New[string, string](capacity)
 	return cache
 }
 
@@ -658,20 +665,63 @@ func (c *Cache) FirstVisitEpoch() string {
 // error is the backend's: a visit that isn't recorded would let a later return
 // to the previous head look like the same visit, so the caller must not
 // analyse under it.
+//
+// It also keeps epoch as the head's latest visit (see HeadLastEpoch), written
+// first: a visit recorded without it would leave a later return to the head
+// unable to find what this visit reported.
 func (c *Cache) SetPRHeadEpoch(owner, repo string, pr int, head, epoch string, ttl time.Duration) error {
 	if c == nil || c.s == nil {
 		return nil
 	}
 	key := headEpochKey(owner, repo, pr)
 	if r, ok := c.s.(*redisStore); ok {
+		if err := r.hset(key, headVisitField(head), epoch, ttl); err != nil {
+			return err
+		}
 		return r.hset(key, "v", head+"|"+epoch, ttl)
 	}
 	c.mu.Lock()
 	defer c.mu.Unlock()
+	if c.headVisits != nil {
+		c.headVisits.Add(key+"|"+headVisitField(head), epoch)
+	}
 	if c.visits != nil {
 		c.visits.Add(key, head+"|"+epoch)
 	}
 	return nil
+}
+
+// headVisitField is the field of the PR's visit record that keeps the epoch
+// of head's latest visit.
+func headVisitField(head string) string {
+	return "h:" + strings.ToLower(head)
+}
+
+// HeadLastEpoch returns the epoch of the latest recorded visit to head, also
+// after the PR moved on to another head; ok is false when none is recorded.
+// It lives in the PR's visit record, so it lasts as long as the visit does.
+// The error is the backend's.
+func (c *Cache) HeadLastEpoch(owner, repo string, pr int, head string) (epoch string, ok bool, err error) {
+	if c == nil || c.s == nil {
+		return "", false, nil
+	}
+	key := headEpochKey(owner, repo, pr)
+	if r, isRedis := c.s.(*redisStore); isRedis {
+		m, err := r.hgetall(key)
+		if err != nil {
+			r.lastFailure.Store(time.Now().UnixNano())
+			return "", false, err
+		}
+		epoch, ok = m[headVisitField(head)]
+		return epoch, ok, nil
+	}
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if c.headVisits == nil {
+		return "", false, nil
+	}
+	epoch, ok = c.headVisits.Get(key + "|" + headVisitField(head))
+	return epoch, ok, nil
 }
 
 // TouchPRHeadEpoch renews the PR's recorded visit without changing it, so it

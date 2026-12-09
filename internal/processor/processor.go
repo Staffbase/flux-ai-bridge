@@ -1392,6 +1392,31 @@ func (p *Processor) resolveHeadEpochs(ctx context.Context, owner, repo string, p
 	return out, nil
 }
 
+// relistHeadScopes puts the Kustomizations that reported on the head's
+// previous visit (prevEpoch) back on the PR's roster when a new visit to the
+// head starts. The roster is shared by the PR's heads, so a head the PR moved
+// to meanwhile can have de-scoped some of them; the return carries them again
+// and its rollback redeploys them, so its flux-success must wait for their
+// reports too, not only for the Kustomizations the other head kept. The new
+// visit's outcomes stay empty. A Kustomization that reported its own removal
+// on that visit is left off: it was deleted then, and doesn't report again.
+// Best-effort like the roster writes; a head never visited before has no
+// reports, and costs one read.
+func (p *Processor) relistHeadScopes(owner, repo string, pr bridgegithub.PRInfo, prevEpoch string) {
+	if !p.cfg.PRLabelEnabled {
+		return
+	}
+	prev := pr
+	prev.Epoch = prevEpoch
+	for scope := range p.dedupe.ScopeOutcomes(owner, repo, pr.Number, prev.AdmissionKey()) {
+		ns, name, _ := strings.Cut(scope, "/")
+		if rec, ok := p.dedupe.LastPROutcome(ns, name, pr.Number, prev.AdmissionKey()); ok && rec == outcomeRecordSelfRemoval {
+			continue
+		}
+		p.dedupe.AddPRScope(owner, repo, pr.Number, scope, p.scopeOutcomeTTL())
+	}
+}
+
 // visitTTL is the lifetime of a PR's recorded head visit, renewed on every
 // event for the head. A lost visit reads as a head's first visit, and a return
 // to a head whose first visit's records are still held would then be skipped.
@@ -1450,6 +1475,22 @@ func (p *Processor) resolveHeadEpoch(ctx context.Context, owner, repo string, pr
 			}
 			next = nextHeadEpoch(head, epoch, pr.HeadSHA)
 		}
+		// The epoch of this head's previous visit, if any: its reports name the
+		// Kustomizations a return to the head must wait for (relistHeadScopes).
+		// Unreadable like the visit itself, it fails the event.
+		var prevEpoch string
+		if known {
+			// None recorded (ok false, prevEpoch ""): the head was last visited
+			// before visits were recorded (or not at all), under the plain head
+			// key.
+			e, ok, err := p.dedupe.HeadLastEpoch(owner, repo, pr.Number, pr.HeadSHA)
+			if err != nil {
+				return pr, false, err
+			}
+			if ok {
+				prevEpoch = e
+			}
+		}
 		// Re-read: another worker may have recorded a visit while this one
 		// confirmed the head; start over from it (confirming the live head
 		// again) instead of overwriting it. An unreadable record can't be
@@ -1470,6 +1511,7 @@ func (p *Processor) resolveHeadEpoch(ctx context.Context, owner, repo string, pr
 		if known {
 			p.logger.Info("PR head changed; this visit to the head is analysed afresh",
 				"owner", owner, "repo", repo, "pr", pr.Number, "head_sha", pr.HeadSHA, "previous_head", head, "epoch", next)
+			p.relistHeadScopes(owner, repo, pr, prevEpoch)
 		} else if next != "" {
 			p.logger.Info("PR has no recorded head visit and the in-memory dedupe has evicted visits; this head is analysed afresh",
 				"owner", owner, "repo", repo, "pr", pr.Number, "head_sha", pr.HeadSHA, "epoch", next)
@@ -1905,6 +1947,16 @@ func (p *Processor) filterPRs(ctx context.Context, owner, repo, ns, name, revisi
 				"pr", pr.Number, "kustomization", ns+"/"+name)
 		}
 		if definitive && inventoryTrusted {
+			// Only the PR's current visit cleans up: this event's attribution can
+			// be overtaken by a push (or a return to this head) whose own events
+			// already delivered here, and removing that comment would erase the
+			// current verdict, which nothing re-posts while its head stays
+			// deduped. Unreadable, the cleanup waits for a later event.
+			if obsolete, verr := p.visitObsolete(owner, repo, pr); verr != nil || obsolete {
+				p.logger.Info("de-scope cleanup skipped: the PR's head visit is unreadable or no longer this event's",
+					"pr", pr.Number, "head_sha", pr.HeadSHA, "kustomization", ns+"/"+name, "unreadable", verr != nil)
+				continue
+			}
 			if rerr := p.commenter.RemoveComment(ctx, owner, repo, ns, name, pr.Number); rerr != nil {
 				p.logger.Warn("stale comment cleanup failed for de-scoped PR",
 					"pr", pr.Number, "kustomization", ns+"/"+name, "error", rerr.Error())

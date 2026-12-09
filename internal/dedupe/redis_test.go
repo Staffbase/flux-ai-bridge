@@ -650,6 +650,28 @@ func TestPRHeadEpoch_SurvivesLabelStateChurn(t *testing.T) {
 	}
 }
 
+// Each head's latest visit stays readable after the PR moved on, so a return
+// to the head can find what that visit reported.
+func TestHeadLastEpoch_KeepsEachHeadsLatestVisit(t *testing.T) {
+	r, _ := newRedis(t)
+	for name, c := range map[string]*dedupe.Cache{"memory": dedupe.NewNoExpiry(16), "redis": r} {
+		t.Run(name, func(t *testing.T) {
+			_ = c.SetPRHeadEpoch("o", "r", 42, "H1", "", 0)
+			_ = c.SetPRHeadEpoch("o", "r", 42, "h2", "e2", 0)
+			_ = c.SetPRHeadEpoch("o", "r", 42, "h1", "e3", 0)
+			_ = c.SetPRHeadEpoch("o", "r", 42, "h4", "e4", 0)
+			for head, want := range map[string]string{"h1": "e3", "h2": "e2", "h4": "e4"} {
+				if got, ok, err := c.HeadLastEpoch("o", "r", 42, head); err != nil || !ok || got != want {
+					t.Errorf("HeadLastEpoch(%s) = (%q, %v, %v), want %q", head, got, ok, err, want)
+				}
+			}
+			if _, ok, err := c.HeadLastEpoch("o", "r", 42, "h9"); ok || err != nil {
+				t.Errorf("HeadLastEpoch of a head never visited = (%v, %v), want none", ok, err)
+			}
+		})
+	}
+}
+
 // A PR without a recorded visit may be one whose visit was lost. In memory,
 // once the visits LRU evicted a visit, a first visit gets an epoch naming the
 // eviction count, so it can't reuse the records of a visit recorded before.

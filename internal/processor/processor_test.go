@@ -26,6 +26,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/alicebob/miniredis/v2"
 	eventv1 "github.com/fluxcd/pkg/apis/event/v1beta1"
 	"github.com/prometheus/client_golang/prometheus/testutil"
 	"github.com/staffbase/flux-ai-bridge/internal/config"
@@ -1401,6 +1402,114 @@ func TestDescopeLabel_ObsoleteVisitLeavesTheRoster(t *testing.T) {
 			}
 			if listed, descoping, err := cache.ReadPRScopeState("owner", "repo", 42, "default/web"); err != nil || !listed || descoping {
 				t.Errorf("roster entry: listed %v, descoping %v (err %v); want it still listed", listed, descoping, err)
+			}
+		})
+	}
+}
+
+// An event whose attribution finds the PR no longer touching this
+// Kustomization removes the PR's comment here, but only for the PR's current
+// visit: an event of a head the PR has left (or of an earlier visit to its
+// head) can be overtaken by the current visit's own delivery, and removing
+// that comment would erase the current verdict. An unreadable visit leaves the
+// cleanup to a later event.
+func TestFilterPRs_ObsoleteVisitKeepsTheComment(t *testing.T) {
+	type tc struct {
+		name  string
+		setup func(cache *dedupe.Cache, mr *miniredis.Miniredis)
+	}
+	cases := []tc{{name: "visit unreadable", setup: func(_ *dedupe.Cache, mr *miniredis.Miniredis) { mr.SetError("LOADING") }}}
+	for _, visit := range obsoleteVisits {
+		cases = append(cases, tc{name: visit.name, setup: func(cache *dedupe.Cache, _ *miniredis.Miniredis) {
+			_ = cache.SetPRHeadEpoch("owner", "repo", 42, visit.head, visit.epoch, 0)
+		}})
+	}
+	for _, c := range cases {
+		t.Run(c.name, func(t *testing.T) {
+			cache, mr := newRedisDedupe(t)
+			commenterMock := &fakeCommenter{
+				prNumber: 42, prState: "open", prHeadSHA: "h1",
+				prFiles: []bridgegithub.PRFile{{Path: "other.yaml", BlobSHA: "b1", Status: "modified"}},
+				blobs:   map[string][]byte{"b1": []byte("apiVersion: v1\nkind: ConfigMap\nmetadata:\n  name: other\n  namespace: default\n")},
+			}
+			cfg := &config.Config{GitHubRepo: "owner/repo", LLMProvider: "none", PRLabelEnabled: true}
+			proc := New(cfg, &fakeMCPClient{}, nil, nil, commenterMock, nil, cache, slog.Default())
+			c.setup(cache, mr)
+
+			inventory := map[string]struct{}{"default_any__ConfigMap": {}}
+			prs := []bridgegithub.PRInfo{{Number: 42, State: "open", HeadSHA: "h1"}}
+			out, _, _, _, err := proc.filterPRs(context.Background(), "owner", "repo", "default", "apps", "srcrev", inventory, nil, false, true, "", prs)
+			if err != nil {
+				t.Fatalf("filterPRs: %v", err)
+			}
+			if len(out) != 0 {
+				t.Fatalf("setup: the PR is attributed (%+v), want a definitive no-match", out)
+			}
+			if len(commenterMock.removeCalls) != 0 {
+				t.Errorf("an obsolete or unreadable visit removed the comment: %+v", commenterMock.removeCalls)
+			}
+		})
+	}
+}
+
+// The roster is shared by the PR's heads. h1 touches api and web, h2
+// de-scopes web, and the PR returns to h1: the return redeploys web too, so
+// its flux-success must wait for web's report, not only for api's. A
+// Kustomization that reported its own removal on h1's earlier visit was
+// deleted then and stays off.
+func TestResolveHeadEpochs_ReturnRelistsTheHeadsScopes(t *testing.T) {
+	for _, selfRemoved := range []bool{false, true} {
+		t.Run(fmt.Sprintf("web self-removed=%v", selfRemoved), func(t *testing.T) {
+			cache := dedupe.NewNoExpiry(64)
+			commenterMock := &fakeCommenter{prNumber: 42, prState: "open"}
+			cfg := &config.Config{GitHubRepo: "owner/repo", LLMProvider: "none", PRLabelEnabled: true}
+			proc := New(cfg, &fakeMCPClient{}, nil, nil, commenterMock, nil, cache, slog.Default())
+			ctx := context.Background()
+			visit := func(head string) bridgegithub.PRInfo {
+				t.Helper()
+				commenterMock.prHeadSHA = head
+				got, err := proc.resolveHeadEpochs(ctx, "owner", "repo", []bridgegithub.PRInfo{{Number: 42, State: "open", HeadSHA: head}})
+				if err != nil || len(got) != 1 {
+					t.Fatalf("resolveHeadEpochs %s = %+v, %v", head, got, err)
+				}
+				return got[0]
+			}
+			reconcile := func(scope string, pr bridgegithub.PRInfo) {
+				t.Helper()
+				if err := proc.reconcileLabels(ctx, "owner", "repo", scope, pr, bridgegithub.OutcomeSuccess); err != nil {
+					t.Fatalf("reconcileLabels %s@%s: %v", scope, pr.AdmissionKey(), err)
+				}
+			}
+
+			h1 := visit("h1")
+			reconcile("default/api", h1)
+			reconcile("default/web", h1)
+			if selfRemoved {
+				cache.RecordPROutcome("default", "web", 42, h1.AdmissionKey(), outcomeRecordSelfRemoval, 0)
+			}
+			h2 := visit("h2")
+			proc.descopeLabel(ctx, "owner", "repo", h2, "default/web")
+			if roster := cache.PRScopes("owner", "repo", 42); slices.Contains(roster, "default/web") {
+				t.Fatalf("setup: h2's de-scope left web on the roster: %v", roster)
+			}
+
+			back := visit("h1")
+			if back.Epoch == h1.Epoch {
+				t.Fatalf("setup: the return kept the visit %q", h1.Epoch)
+			}
+			if got := slices.Contains(cache.PRScopes("owner", "repo", 42), "default/web"); got == selfRemoved {
+				t.Fatalf("web on the roster after the return = %v, want %v", got, !selfRemoved)
+			}
+			if got := cache.ScopeOutcomes("owner", "repo", 42, back.AdmissionKey()); len(got) != 0 {
+				t.Errorf("the return's visit starts with outcomes %v, want none", got)
+			}
+			reconcile("default/api", back)
+			want := bridgegithub.OutcomeWarning
+			if selfRemoved {
+				want = bridgegithub.OutcomeSuccess
+			}
+			if label, _ := lastLabel(commenterMock.labelCalls, 42); label != want {
+				t.Errorf("label after api reported on the return = %q, want %q", label, want)
 			}
 		})
 	}
