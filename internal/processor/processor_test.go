@@ -1078,16 +1078,18 @@ func TestProcess_PRLabel_ExhaustedReEvalReassertsItsLabel(t *testing.T) {
 }
 
 // In memory, a PR's visit can be evicted while its earlier visits' admission
-// marks are still held (they live in another LRU). A return to h1 after h1 →
-// h2 and such an eviction must still be analysed afresh: read as h1's first
-// visit with the plain head key, it would find h1's old mark and keep the
-// label of the cluster state before the return.
+// marks are still held (they live in another LRU): the visits of PR candidates
+// that attribution then filters out take visit entries but write no marks. A
+// return to h1 after h1 → h2 and such an eviction must still be analysed
+// afresh: read as h1's first visit with the plain head key, it would find h1's
+// old mark and keep the label of the cluster state before the return.
 func TestProcess_LostVisitReanalysesTheReturn(t *testing.T) {
 	mcpMock := &fakeMCPClient{
 		data:      []byte(kustomizationOneInventoryEntry),
 		resources: map[string][]byte{"v1|ConfigMap|any|default": []byte(healthyConfigMapYAML)},
 	}
-	commenterMock := &fakeCommenter{prNumber: 42, prState: "open", prHeadSHA: "h1"}
+	matching := []bridgegithub.PRFile{{Path: "any.yaml", BlobSHA: "default-blob", Status: "modified"}}
+	commenterMock := &fakeCommenter{filesByPR: map[int][]bridgegithub.PRFile{42: matching}}
 	cfg := &config.Config{
 		GitHubRepo: "owner/repo", LLMProvider: "none", PRLabelEnabled: true, CommentOnSuccess: true,
 		ReadinessPollInterval: time.Millisecond, ReadinessPollTimeout: 10 * time.Millisecond,
@@ -1101,22 +1103,31 @@ func TestProcess_LostVisitReanalysesTheReturn(t *testing.T) {
 		Severity:       eventv1.EventSeverityInfo,
 		Reason:         "ReconciliationSucceeded",
 	}
-	for _, head := range []string{"h1", "h2"} {
-		commenterMock.prHeadSHA = head
+	process := func(prs ...bridgegithub.PRInfo) {
+		t.Helper()
+		commenterMock.prs = prs
 		if err := proc.Process(ctx, event, "srcrev"); err != nil {
-			t.Fatalf("Process %s: %v", head, err)
+			t.Fatalf("Process %+v: %v", prs, err)
 		}
 	}
-	// Other PRs' events evict this PR's visit; its two marks stay.
+	process(bridgegithub.PRInfo{Number: 42, State: "open", HeadSHA: "h1"})
+	process(bridgegithub.PRInfo{Number: 42, State: "open", HeadSHA: "h2"})
+	// Candidates that touch nothing here: attribution filters them out after
+	// their visits are recorded, which evicts PR 42's visit; its marks stay.
+	candidates := make([]bridgegithub.PRInfo, 0, capacity)
 	for pr := 100; pr < 100+capacity; pr++ {
-		_ = cache.SetPRHeadEpoch("owner", "repo", pr, "x", "", 0)
+		candidates = append(candidates, bridgegithub.PRInfo{Number: pr, State: "open", HeadSHA: "x"})
 	}
+	process(candidates...)
 	if _, _, known, _ := cache.PRHeadEpoch("owner", "repo", 42); known {
 		t.Fatal("setup: the PR's visit is still recorded")
 	}
 	posts := len(commenterMock.posts)
+	if posts != 2 {
+		t.Fatalf("setup: posts = %d, want 2 (h1 and h2 analysed, the candidates filtered out)", posts)
+	}
 
-	commenterMock.prHeadSHA = "h1"
+	commenterMock.prs = []bridgegithub.PRInfo{{Number: 42, State: "open", HeadSHA: "h1"}}
 	if err := proc.Process(ctx, event, "srcrev"); err != nil {
 		t.Fatalf("Process after the return to h1: %v", err)
 	}
