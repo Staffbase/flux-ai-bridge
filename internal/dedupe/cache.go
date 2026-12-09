@@ -110,6 +110,12 @@ type Cache struct {
 	// means an extra re-eval, never a correctness issue. nil for the
 	// Redis-backed Cache (counted via INCR) and the disabled Cache.
 	reevals *lru.Cache[Key, int]
+	// visits holds, per PR, the head visit the bridge last recorded ("head|
+	// epoch", see PRHeadEpoch). Its own LRU, so the per-head label state can't
+	// evict it: a lost visit makes a return to an earlier head look like that
+	// head's first visit, whose admission marks may still be held. nil for
+	// the Redis-backed Cache (a HASH) and the disabled Cache.
+	visits *lru.Cache[string, string]
 	// cooldowns holds, per admission mark, the time an ExpirePR cooldown lapses
 	// — the in-memory stand-in for a Redis key expiry. nil for the Redis-backed
 	// Cache (EXPIRE) and the disabled Cache.
@@ -147,8 +153,9 @@ func New(ttl time.Duration, capacity int) *Cache {
 	outcomes, _ := lru.New[Key, string](capacity)
 	labels, _ := lru.New[string, map[string]string](capacity)
 	reevals, _ := lru.New[Key, int](capacity)
+	visits, _ := lru.New[string, string](capacity)
 	cooldowns, _ := lru.New[Key, time.Time](capacity)
-	return &Cache{s: expirable.NewLRU[Key, time.Time](capacity, nil, ttl), outcomes: outcomes, labels: labels, reevals: reevals, cooldowns: cooldowns}
+	return &Cache{s: expirable.NewLRU[Key, time.Time](capacity, nil, ttl), outcomes: outcomes, labels: labels, reevals: reevals, visits: visits, cooldowns: cooldowns}
 }
 
 // NewNoExpiry constructs a Cache whose entries never expire. Eviction is
@@ -165,8 +172,9 @@ func NewNoExpiry(capacity int) *Cache {
 	outcomes, _ := lru.New[Key, string](capacity)
 	labels, _ := lru.New[string, map[string]string](capacity)
 	reevals, _ := lru.New[Key, int](capacity)
+	visits, _ := lru.New[string, string](capacity)
 	cooldowns, _ := lru.New[Key, time.Time](capacity)
-	return &Cache{s: c, outcomes: outcomes, labels: labels, reevals: reevals, cooldowns: cooldowns}
+	return &Cache{s: c, outcomes: outcomes, labels: labels, reevals: reevals, visits: visits, cooldowns: cooldowns}
 }
 
 // WithMaxTTL sets the backstop expiry for Redis-backed records written with
@@ -585,8 +593,10 @@ func (c *Cache) PRHeadEpoch(owner, repo string, pr int) (head, epoch string, ok 
 		}
 	} else {
 		c.mu.Lock()
-		if c.labels != nil {
-			m, _ = c.labels.Get(key)
+		if c.visits != nil {
+			if v, found := c.visits.Get(key); found {
+				m = map[string]string{"v": v}
+			}
 		}
 		c.mu.Unlock()
 	}
@@ -612,10 +622,30 @@ func (c *Cache) SetPRHeadEpoch(owner, repo string, pr int, head, epoch string, t
 	}
 	c.mu.Lock()
 	defer c.mu.Unlock()
-	if c.labels != nil {
-		c.labels.Add(key, map[string]string{"v": head + "|" + epoch})
+	if c.visits != nil {
+		c.visits.Add(key, head+"|"+epoch)
 	}
 	return nil
+}
+
+// TouchPRHeadEpoch renews the PR's recorded visit without changing it, so it
+// outlives the records keyed by it (admission marks, outcome records, scope
+// outcomes) that later events write. Best-effort; in memory it marks the
+// visit as recently used.
+func (c *Cache) TouchPRHeadEpoch(owner, repo string, pr int, ttl time.Duration) {
+	if c == nil || c.s == nil {
+		return
+	}
+	key := headEpochKey(owner, repo, pr)
+	if r, ok := c.s.(*redisStore); ok {
+		r.expireLabelState(key, ttl)
+		return
+	}
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if c.visits != nil {
+		c.visits.Get(key)
+	}
 }
 
 // TouchPRScopes renews the expiry of a PR's roster without changing it, pending

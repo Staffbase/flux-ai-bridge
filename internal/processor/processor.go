@@ -1052,7 +1052,14 @@ func (p *Processor) deliver(ctx context.Context, d prDelivery, prs []bridgegithu
 	// applies to the marks of PRs whose labels failed (not kept).
 	var labelCooldown time.Duration
 	for _, pr := range prs {
-		if p.visitSuperseded(owner, repo, pr) {
+		superseded, err := p.visitSuperseded(owner, repo, pr)
+		if err != nil {
+			// Not knowing whether this analysis is still current, change
+			// nothing; the marks not yet kept are released, so a later event
+			// retries.
+			return labelCooldown, err
+		}
+		if superseded {
 			// The PR left this head and came back while this analysis ran: it
 			// describes the cluster before the return, so it must neither
 			// replace nor remove the comment of the current visit, nor label.
@@ -1344,6 +1351,29 @@ func (p *Processor) resolveHeadEpochs(ctx context.Context, owner, repo string, p
 	return out, nil
 }
 
+// visitTTL is the lifetime of a PR's recorded head visit, renewed on every
+// event for the head. A lost visit reads as a head's first visit, and a return
+// to a head whose first visit's records are still held would then be skipped.
+// So the visit outlives every record keyed by it that an event writes: the
+// longest is a success outcome record (floor plus at least labelStateTTL),
+// and records without their own expiry live until the persistence backstop
+// (none without one: then neither does the visit). visitTTLMargin covers an
+// analysis that writes its records after the visit was renewed.
+func (p *Processor) visitTTL() time.Duration {
+	floor := max(p.cfg.DedupePRReEvalTTL, 0)
+	if floor == 0 && p.cfg.DedupePersistenceMaxTTL <= 0 {
+		return 0
+	}
+	longest := floor + max(labelStateTTL, floor)
+	if floor == 0 {
+		longest = max(longest, p.cfg.DedupePersistenceMaxTTL)
+	}
+	return longest + visitTTLMargin
+}
+
+// visitTTLMargin: see visitTTL.
+const visitTTLMargin = time.Hour
+
 // headVisitAttempts bounds how often resolveHeadEpoch starts over because
 // another worker changed the PR's recorded visit while it confirmed the head.
 const headVisitAttempts = 3
@@ -1358,6 +1388,7 @@ func (p *Processor) resolveHeadEpoch(ctx context.Context, owner, repo string, pr
 		}
 		if known && strings.EqualFold(head, pr.HeadSHA) {
 			pr.Epoch = epoch
+			p.dedupe.TouchPRHeadEpoch(owner, repo, pr.Number, p.visitTTL())
 			return pr, true, nil
 		}
 		next := "" // a head's first recorded visit keeps the plain head key
@@ -1387,7 +1418,7 @@ func (p *Processor) resolveHeadEpoch(ctx context.Context, owner, repo string, pr
 		if k2 != known || h2 != head || e2 != epoch {
 			continue
 		}
-		if err := p.dedupe.SetPRHeadEpoch(owner, repo, pr.Number, pr.HeadSHA, next, 0); err != nil {
+		if err := p.dedupe.SetPRHeadEpoch(owner, repo, pr.Number, pr.HeadSHA, next, p.visitTTL()); err != nil {
 			p.logger.Warn("skipping PR: its head visit can't be recorded",
 				"owner", owner, "repo", repo, "pr", pr.Number, "head_sha", pr.HeadSHA, "error", err.Error())
 			return pr, false, nil
@@ -1422,10 +1453,17 @@ var errVisitSuperseded = errors.New("PR returned to this head since the analysis
 // visit to the same head (the PR left the head and came back). An analysis of
 // the earlier visit that is still in flight must not write the label: it would
 // describe the cluster before the return. A different recorded head is left to
-// SetPRLabels' live-head check; an unreadable record doesn't block the write.
-func (p *Processor) visitSuperseded(owner, repo string, pr bridgegithub.PRInfo) bool {
+// SetPRLabels' live-head check.
+//
+// An unreadable record returns the error: the caller can't tell a superseded
+// visit from the current one, so it changes nothing and leaves the PR to a
+// later event.
+func (p *Processor) visitSuperseded(owner, repo string, pr bridgegithub.PRInfo) (bool, error) {
 	head, epoch, known, err := p.dedupe.PRHeadEpoch(owner, repo, pr.Number)
-	return err == nil && known && strings.EqualFold(head, pr.HeadSHA) && epoch != pr.Epoch
+	if err != nil {
+		return false, fmt.Errorf("dedupe unavailable: PR head visit unreadable: %w", err)
+	}
+	return known && strings.EqualFold(head, pr.HeadSHA) && epoch != pr.Epoch, nil
 }
 
 // reassertPRLabel rewrites the PR's label from the outcomes already recorded
@@ -1500,7 +1538,9 @@ func (p *Processor) applyPRLabel(ctx context.Context, owner, repo string, pr bri
 	mu := &p.labelLocks[labelLockIndex(owner, repo, prNumber)]
 	mu.Lock()
 	defer mu.Unlock()
-	if p.visitSuperseded(owner, repo, pr) {
+	if superseded, err := p.visitSuperseded(owner, repo, pr); err != nil {
+		return err
+	} else if superseded {
 		p.logger.Info("skipping PR label write: the PR returned to this head since this analysis started",
 			"owner", owner, "repo", repo, "pr", prNumber, "head_sha", headSHA, "epoch", pr.Epoch)
 		return errVisitSuperseded

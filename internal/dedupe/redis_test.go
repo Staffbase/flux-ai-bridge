@@ -635,3 +635,17 @@ func TestPRHeadEpoch_RoundTrip(t *testing.T) {
 		})
 	}
 }
+
+// In memory, a PR's recorded visit has its own LRU: per-head label state for
+// other PRs can't evict it while its admission marks are still held.
+func TestPRHeadEpoch_SurvivesLabelStateChurn(t *testing.T) {
+	c := dedupe.NewNoExpiry(4)
+	_ = c.SetPRHeadEpoch("o", "r", 42, "h2", "e1", 0)
+	for pr := 1; pr <= 10; pr++ {
+		c.PutScopeOutcome("o", "r", pr, "h", "ns/k", "success", 0)
+		c.AddPRScope("o", "r", pr, "ns/k", 0)
+	}
+	if head, epoch, ok, err := c.PRHeadEpoch("o", "r", 42); !ok || err != nil || head != "h2" || epoch != "e1" {
+		t.Fatalf("PRHeadEpoch after label-state churn = (%q, %q, %v, %v), want the visit kept", head, epoch, ok, err)
+	}
+}

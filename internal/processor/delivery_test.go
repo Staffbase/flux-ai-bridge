@@ -16,6 +16,7 @@ package processor
 
 import (
 	"context"
+	"fmt"
 	"errors"
 	"log/slog"
 	"net/http"
@@ -687,5 +688,63 @@ func TestProcess_SkippedHeadKeepsTheRosterAlive(t *testing.T) {
 	}
 	if l := last(); l.HeadSHA != "h2" || l.Outcome != bridgegithub.OutcomeWarning {
 		t.Fatalf("label after the roster's original expiry = %+v, want flux-warning on h2: web never reported", l)
+	}
+}
+
+// On Redis, a PR's recorded visit outlives the records keyed by it, also
+// with a persistence backstop shorter than the success outcome record's 7
+// days, and every event for the head renews it. Lost, it would make a return
+// to the head look like its first visit, whose records are still held.
+func TestResolveHeadEpochs_VisitOutlivesItsRecords(t *testing.T) {
+	cache, mr := newRedisDedupe(t)
+	cache = cache.WithMaxTTL(time.Hour)
+	commenterMock := &fakeCommenter{prNumber: 42, prState: "open", prHeadSHA: "h1"}
+	cfg := &config.Config{GitHubRepo: "owner/repo", LLMProvider: "none", PRLabelEnabled: true, DedupePersistenceMaxTTL: time.Hour}
+	proc := New(cfg, &fakeMCPClient{}, nil, nil, commenterMock, nil, cache, slog.Default())
+	looked := []bridgegithub.PRInfo{{Number: 42, State: "open", HeadSHA: "h1"}}
+	const visitKey = "p:label:owner/repo:pr42:head"
+	successRecord := proc.outcomeRecordTTL(string(bridgegithub.OutcomeSuccess))
+
+	if _, err := proc.resolveHeadEpochs(context.Background(), "owner", "repo", looked); err != nil {
+		t.Fatalf("resolveHeadEpochs: %v", err)
+	}
+	if ttl := mr.TTL(visitKey); ttl <= successRecord {
+		t.Fatalf("visit TTL = %s, want longer than the success outcome record's %s", ttl, successRecord)
+	}
+
+	mr.FastForward(6 * 24 * time.Hour)
+	if _, err := proc.resolveHeadEpochs(context.Background(), "owner", "repo", looked); err != nil {
+		t.Fatalf("resolveHeadEpochs: %v", err)
+	}
+	if ttl := mr.TTL(visitKey); ttl <= successRecord {
+		t.Errorf("visit TTL after a later event = %s, want it renewed past %s", ttl, successRecord)
+	}
+}
+
+// A delivery that can't read the PR's visit can't tell whether its analysis
+// was superseded by a return to the head, so it changes nothing: no comment
+// post or removal, no label, and an error so the mark is released.
+func TestDeliver_UnreadableVisitChangesNothing(t *testing.T) {
+	for _, suppress := range []bool{false, true} {
+		t.Run(fmt.Sprintf("suppress=%v", suppress), func(t *testing.T) {
+			cache, mr := newRedisDedupe(t)
+			commenterMock := &fakeCommenter{prNumber: 42, prState: "open", prHeadSHA: "h1"}
+			cfg := &config.Config{GitHubRepo: "owner/repo", LLMProvider: "none", PRLabelEnabled: true}
+			proc := New(cfg, &fakeMCPClient{}, nil, nil, commenterMock, nil, cache, slog.Default())
+			mr.SetError("LOADING simulated outage")
+
+			d := prDelivery{owner: "owner", repo: "repo", ns: "default", name: "apps", body: "b", outcome: bridgegithub.OutcomeSuccess, suppress: suppress}
+			keep := map[int]bool{}
+			if _, err := proc.deliver(context.Background(), d, []bridgegithub.PRInfo{{Number: 42, State: "open", HeadSHA: "h1"}}, keep); err == nil {
+				t.Fatal("deliver with an unreadable visit: err = nil, want an error")
+			}
+			if len(commenterMock.posts) != 0 || len(commenterMock.removeCalls) != 0 || len(commenterMock.labelCalls) != 0 || keep[42] {
+				t.Errorf("deliver changed the PR: posts %d, removes %d, labels %d, mark kept %v",
+					len(commenterMock.posts), len(commenterMock.removeCalls), len(commenterMock.labelCalls), keep[42])
+			}
+			if err := proc.reconcileLabels(context.Background(), "owner", "repo", "default/apps", bridgegithub.PRInfo{Number: 42, State: "open", HeadSHA: "h1"}, bridgegithub.OutcomeSuccess); err == nil || len(commenterMock.labelCalls) != 0 {
+				t.Errorf("reconcileLabels with an unreadable visit = %v, %d label calls; want an error and no label", err, len(commenterMock.labelCalls))
+			}
+		})
 	}
 }
