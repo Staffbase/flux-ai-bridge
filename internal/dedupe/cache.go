@@ -578,6 +578,9 @@ func (c *Cache) PRHeadEpoch(owner, repo string, pr int) (head, epoch string, ok 
 	var m map[string]string
 	if r, isRedis := c.s.(*redisStore); isRedis {
 		if m, err = r.hgetall(key); err != nil {
+			// The visit gates admission like the admission write does, so a
+			// failed read marks the backend unhealthy for Available too.
+			r.lastFailure.Store(time.Now().UnixNano())
 			return "", "", false, err
 		}
 	} else {

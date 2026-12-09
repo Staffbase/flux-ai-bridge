@@ -1179,7 +1179,10 @@ func TestResolveHeadEpochs_ConcurrentReturnAgreesOnTheVisit(t *testing.T) {
 	looked := []bridgegithub.PRInfo{{Number: 42, State: "open", HeadSHA: "h1"}}
 
 	_ = cache.SetPRHeadEpoch("owner", "repo", 42, "h2", "", 0)
-	first := proc.resolveHeadEpochs(ctx, "owner", "repo", looked)
+	first, err := proc.resolveHeadEpochs(ctx, "owner", "repo", looked)
+	if err != nil {
+		t.Fatalf("resolveHeadEpochs: %v", err)
+	}
 	if len(first) != 1 || first[0].Epoch == "" {
 		t.Fatalf("the return to h1 = %+v, want one PR with a new epoch", first)
 	}
@@ -1188,7 +1191,10 @@ func TestResolveHeadEpochs_ConcurrentReturnAgreesOnTheVisit(t *testing.T) {
 	}
 
 	_ = cache.SetPRHeadEpoch("owner", "repo", 42, "h2", "", 0) // the second worker read the same visit
-	second := proc.resolveHeadEpochs(ctx, "owner", "repo", looked)
+	second, err := proc.resolveHeadEpochs(ctx, "owner", "repo", looked)
+	if err != nil {
+		t.Fatalf("resolveHeadEpochs: %v", err)
+	}
 	if len(second) != 1 || second[0].Epoch != first[0].Epoch {
 		t.Fatalf("second worker's visit = %+v, want the first worker's epoch %q", second, first[0].Epoch)
 	}
@@ -1210,8 +1216,8 @@ func TestResolveHeadEpochs_NewerVisitRecordedMeanwhileIsKept(t *testing.T) {
 		_ = cache.SetPRHeadEpoch("owner", "repo", 42, "h1", "newer", 0)
 	}
 
-	got := proc.resolveHeadEpochs(context.Background(), "owner", "repo", []bridgegithub.PRInfo{{Number: 42, State: "open", HeadSHA: "h1"}})
-	if len(got) != 1 || got[0].Epoch != "newer" {
+	got, err := proc.resolveHeadEpochs(context.Background(), "owner", "repo", []bridgegithub.PRInfo{{Number: 42, State: "open", HeadSHA: "h1"}})
+	if err != nil || len(got) != 1 || got[0].Epoch != "newer" {
 		t.Fatalf("resolved visit = %+v, want the visit recorded meanwhile (epoch newer)", got)
 	}
 	if _, epoch, _, _ := cache.PRHeadEpoch("owner", "repo", 42); epoch != "newer" {
@@ -1219,20 +1225,65 @@ func TestResolveHeadEpochs_NewerVisitRecordedMeanwhileIsKept(t *testing.T) {
 	}
 }
 
-// A head change whose visit can't be recorded isn't analysed: unrecorded, a
-// later return to the previous head would look like that head's old visit.
-func TestResolveHeadEpochs_UnrecordedVisitSkipsThePR(t *testing.T) {
-	cache, mr := newRedisDedupe(t)
+// A visit that can't be read, before or after the live-head check, fails the
+// event as a dedupe outage: analysed without its visit, the head would leave
+// the previous head recorded, and a later return to that head would look like
+// its old visit.
+func TestResolveHeadEpochs_UnreadableVisitFailsTheEvent(t *testing.T) {
+	for _, when := range []string{"first read", "re-read"} {
+		t.Run(when, func(t *testing.T) {
+			cache, mr := newRedisDedupe(t)
+			commenterMock := &fakeCommenter{prNumber: 42, prState: "open", prHeadSHA: "h2"}
+			cfg := &config.Config{GitHubRepo: "owner/repo", LLMProvider: "none", PRLabelEnabled: true}
+			proc := New(cfg, &fakeMCPClient{}, nil, nil, commenterMock, nil, cache, slog.Default())
+			if err := cache.SetPRHeadEpoch("owner", "repo", 42, "h1", "", 0); err != nil {
+				t.Fatalf("SetPRHeadEpoch: %v", err)
+			}
+			outage := func() { mr.SetError("LOADING simulated outage") }
+			if when == "first read" {
+				outage()
+			} else {
+				commenterMock.onLiveHead = outage
+			}
+
+			got, err := proc.resolveHeadEpochs(context.Background(), "owner", "repo", []bridgegithub.PRInfo{{Number: 42, State: "open", HeadSHA: "h2"}})
+			if err == nil || !strings.HasPrefix(err.Error(), "dedupe unavailable:") || len(got) != 0 {
+				t.Fatalf("resolveHeadEpochs = %+v, %v; want no PR and a dedupe unavailable error", got, err)
+			}
+			mr.SetError("")
+			if head, _, _, _ := cache.PRHeadEpoch("owner", "repo", 42); head != "h1" {
+				t.Errorf("recorded head = %q, want h1 left as it was", head)
+			}
+		})
+	}
+}
+
+// A worker that confirmed h2 while another worker recorded h3 must confirm
+// the live head again before writing: the PR may have moved on to h3, and an
+// h2 visit written over it would be stale.
+func TestResolveHeadEpochs_HeadChangedDuringConfirmationIsReconfirmed(t *testing.T) {
+	cache := dedupe.NewNoExpiry(16)
 	commenterMock := &fakeCommenter{prNumber: 42, prState: "open", prHeadSHA: "h2"}
 	cfg := &config.Config{GitHubRepo: "owner/repo", LLMProvider: "none", PRLabelEnabled: true}
 	proc := New(cfg, &fakeMCPClient{}, nil, nil, commenterMock, nil, cache, slog.Default())
-	if err := cache.SetPRHeadEpoch("owner", "repo", 42, "h1", "", 0); err != nil {
-		t.Fatalf("SetPRHeadEpoch: %v", err)
+	_ = cache.SetPRHeadEpoch("owner", "repo", 42, "h1", "", 0)
+	commenterMock.onLiveHead = func() {
+		if commenterMock.liveHeadCalls == 1 { // h2 is still live, but h3 is pushed meanwhile
+			_ = cache.SetPRHeadEpoch("owner", "repo", 42, "h3", "e3", 0)
+			return
+		}
+		commenterMock.liveHeadSHA = "h3"
 	}
-	commenterMock.onLiveHead = func() { mr.SetError("LOADING simulated outage") }
 
-	if got := proc.resolveHeadEpochs(context.Background(), "owner", "repo", []bridgegithub.PRInfo{{Number: 42, State: "open", HeadSHA: "h2"}}); len(got) != 0 {
-		t.Fatalf("resolved = %+v, want the PR skipped while its visit can't be recorded", got)
+	got, err := proc.resolveHeadEpochs(context.Background(), "owner", "repo", []bridgegithub.PRInfo{{Number: 42, State: "open", HeadSHA: "h2"}})
+	if err != nil || len(got) != 0 {
+		t.Fatalf("resolveHeadEpochs = %+v, %v; want the stale h2 skipped", got, err)
+	}
+	if head, epoch, _, _ := cache.PRHeadEpoch("owner", "repo", 42); head != "h3" || epoch != "e3" {
+		t.Errorf("recorded visit = (%q, %q), want h3's visit kept", head, epoch)
+	}
+	if commenterMock.liveHeadCalls != 2 {
+		t.Errorf("live head reads = %d, want 2 (confirmed again after the record changed)", commenterMock.liveHeadCalls)
 	}
 }
 
