@@ -19,6 +19,7 @@ import (
 	"errors"
 	"fmt"
 	"log/slog"
+	"maps"
 	"net/http"
 	"net/http/httptest"
 	"slices"
@@ -809,8 +810,11 @@ func TestDeliver_UnsavedHeadScopeIsRetried(t *testing.T) {
 
 // Heads analysed before the per-head set existed have none. A skipped event
 // for such a head fills it from the visit's outcomes, and a return to one
-// that still has none falls back to its outcomes under the plain head key,
-// less a Kustomization that reported its own removal there.
+// still without a set fills it from its outcomes under the plain head key,
+// before relying on it. Either way a Kustomization that reported its own
+// removal there goes in as retired (no entry for it is needed beforehand),
+// and the fill is saved, so a later return after an incomplete visit still
+// waits for every Kustomization.
 func TestHeadScopes_LegacyHeadsAreBackfilled(t *testing.T) {
 	setup := func(t *testing.T) (*dedupe.Cache, *fakeCommenter, *Processor) {
 		cache, _ := newRedisDedupe(t)
@@ -823,25 +827,46 @@ func TestHeadScopes_LegacyHeadsAreBackfilled(t *testing.T) {
 		cache.RecordPROutcome("default", "old", 42, "h1", outcomeRecordSelfRemoval, 0)
 		return cache, commenterMock, proc
 	}
+	want := map[string]bool{"default/api": false, "default/web": false, "default/old": true}
 	sorted := func(s []string) []string { slices.Sort(s); return s }
 
 	t.Run("skipped event", func(t *testing.T) {
 		cache, _, proc := setup(t)
-		_ = cache.AddHeadScope("owner", "repo", 42, "h1", "default/old", 0)
-		_ = cache.RetireHeadScope("owner", "repo", 42, "h1", "default/old", 0)
 		proc.reassertPRLabel(context.Background(), "owner", "repo", bridgegithub.PRInfo{Number: 42, State: "open", HeadSHA: "h1"})
-		if got, _, err := cache.ReadHeadScopes("owner", "repo", 42, "h1"); err != nil || !slices.Equal(sorted(got), []string{"default/api", "default/web"}) {
-			t.Errorf("head set after a skipped event = %v, %v; want api and web (old stays retired)", got, err)
+		if got, err := cache.ReadHeadScopes("owner", "repo", 42, "h1"); err != nil || !maps.Equal(got, want) {
+			t.Errorf("head set after a skipped event = %v, %v; want %v", got, err, want)
 		}
 	})
 	t.Run("return without a set", func(t *testing.T) {
-		cache, _, proc := setup(t)
-		_ = cache.SetPRHeadEpoch("owner", "repo", 42, "h2", "e2", 0)
-		if _, err := proc.resolveHeadEpochs(context.Background(), "owner", "repo", []bridgegithub.PRInfo{{Number: 42, State: "open", HeadSHA: "h1"}}); err != nil {
-			t.Fatalf("resolveHeadEpochs: %v", err)
+		cache, commenterMock, proc := setup(t)
+		ctx := context.Background()
+		visit := func(head string) bridgegithub.PRInfo {
+			t.Helper()
+			commenterMock.prHeadSHA = head
+			got, err := proc.resolveHeadEpochs(ctx, "owner", "repo", []bridgegithub.PRInfo{{Number: 42, State: "open", HeadSHA: head}})
+			if err != nil || len(got) != 1 {
+				t.Fatalf("resolveHeadEpochs %s = %+v, %v", head, got, err)
+			}
+			return got[0]
 		}
+		_ = cache.SetPRHeadEpoch("owner", "repo", 42, "h2", "e2", 0)
+		back := visit("h1")
 		if got := sorted(cache.PRScopes("owner", "repo", 42)); !slices.Equal(got, []string{"default/api", "default/web"}) {
 			t.Errorf("roster after the return = %v, want api and web", got)
+		}
+		if got, err := cache.ReadHeadScopes("owner", "repo", 42, "h1"); err != nil || !maps.Equal(got, want) {
+			t.Errorf("head set after the return = %v, %v; want %v saved", got, err, want)
+		}
+
+		// Only api reports before the PR leaves again; h2 de-scopes web.
+		if err := proc.reconcileLabels(ctx, "owner", "repo", "default/api", back, bridgegithub.OutcomeSuccess); err != nil {
+			t.Fatalf("reconcileLabels: %v", err)
+		}
+		h2 := visit("h2")
+		proc.descopeLabel(ctx, "owner", "repo", h2, "default/web")
+		visit("h1")
+		if !slices.Contains(cache.PRScopes("owner", "repo", 42), "default/web") {
+			t.Errorf("second return dropped web: roster %v", cache.PRScopes("owner", "repo", 42))
 		}
 	})
 }

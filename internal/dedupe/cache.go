@@ -594,12 +594,44 @@ func (c *Cache) AddHeadScope(owner, repo string, pr int, head, scope string, ttl
 	return c.setHeadScope(owner, repo, pr, head, scope, rosterListed, false, ttl)
 }
 
-// BackfillHeadScope is AddHeadScope for a scope known from a visit's recorded
-// outcomes rather than from a report: it leaves an entry already there
-// (listed or retired) as it is. For heads whose set wasn't recorded, as for
-// those analysed before the set existed.
-func (c *Cache) BackfillHeadScope(owner, repo string, pr int, head, scope string, ttl time.Duration) error {
-	return c.setHeadScope(owner, repo, pr, head, scope, rosterListed, true, ttl)
+// WriteHeadScopes writes several entries of the head's set at once: scope →
+// retired (see RetireHeadScope), for a set rebuilt from recorded outcomes
+// rather than from reports. With onlyIfAbsent, entries already there are
+// left as they are (a report or retirement since is newer); without, all of
+// them land in one write or none do, for filling a set that has none yet. The
+// error is the backend's.
+func (c *Cache) WriteHeadScopes(owner, repo string, pr int, head string, entries map[string]bool, onlyIfAbsent bool, ttl time.Duration) error {
+	if c == nil || c.s == nil || len(entries) == 0 {
+		return nil
+	}
+	fields := make(map[string]string, len(entries))
+	for scope, retired := range entries {
+		fields[scope] = rosterListed
+		if retired {
+			fields[scope] = headScopeRetired
+		}
+	}
+	key := labelStateKey(owner, repo, pr, headScopesHead(head))
+	if r, ok := c.s.(*redisStore); ok {
+		return r.hsetFields(key, fields, onlyIfAbsent, ttl)
+	}
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if c.labels == nil {
+		return nil
+	}
+	prev, _ := c.labels.Get(key)
+	next := make(map[string]string, len(prev)+len(fields))
+	for k, v := range prev {
+		next[k] = v
+	}
+	for f, v := range fields {
+		if _, present := next[f]; !present || !onlyIfAbsent {
+			next[f] = v
+		}
+	}
+	c.labels.Add(key, next)
+	return nil
 }
 
 // RetireHeadScope records that the head retired `scope`: the Kustomization
@@ -615,10 +647,7 @@ func (c *Cache) setHeadScope(owner, repo string, pr int, head, scope, value stri
 	}
 	key := labelStateKey(owner, repo, pr, headScopesHead(head))
 	if r, ok := c.s.(*redisStore); ok {
-		if onlyIfAbsent {
-			return r.hsetNX(key, scope, value, ttl)
-		}
-		return r.hset(key, scope, value, ttl)
+		return r.hsetFields(key, map[string]string{scope: value}, onlyIfAbsent, ttl)
 	}
 	c.mu.Lock()
 	defer c.mu.Unlock()
@@ -645,21 +674,20 @@ func (c *Cache) RemoveHeadScope(owner, repo string, pr int, head, scope string) 
 	return err
 }
 
-// ReadHeadScopes returns the head's expected Kustomizations (retired ones
-// left out), and whether the head has a set at all, with the backend read
-// error: a return to the head that can't read them can't tell which
-// Kustomizations its flux-success must wait for.
-func (c *Cache) ReadHeadScopes(owner, repo string, pr int, head string) (scopes []string, recorded bool, err error) {
+// ReadHeadScopes returns the head's set: scope → retired (see
+// RetireHeadScope); empty when the head has none. The error is the backend's:
+// a return to the head that can't read it can't tell which Kustomizations its
+// flux-success must wait for.
+func (c *Cache) ReadHeadScopes(owner, repo string, pr int, head string) (map[string]bool, error) {
 	m, err := c.readLabelState(labelStateKey(owner, repo, pr, headScopesHead(head)))
 	if err != nil {
-		return nil, false, err
+		return nil, err
 	}
+	out := make(map[string]bool, len(m))
 	for scope, v := range m {
-		if v != headScopeRetired {
-			scopes = append(scopes, scope)
-		}
+		out[scope] = v == headScopeRetired
 	}
-	return scopes, len(m) > 0, nil
+	return out, nil
 }
 
 // ListPRScope is AddPRScope with the backend error, for a caller that must not
@@ -767,7 +795,7 @@ func (c *Cache) SetPRHeadEpoch(owner, repo string, pr int, head, epoch string, t
 	}
 	key := headEpochKey(owner, repo, pr)
 	if r, ok := c.s.(*redisStore); ok {
-		return r.hsetKeepingExpiry(key, "v", head+"|"+epoch, ttl)
+		return r.hset(key, "v", head+"|"+epoch, ttl)
 	}
 	c.mu.Lock()
 	defer c.mu.Unlock()
@@ -787,7 +815,7 @@ func (c *Cache) TouchPRHeadEpoch(owner, repo string, pr int, ttl time.Duration) 
 	}
 	key := headEpochKey(owner, repo, pr)
 	if r, ok := c.s.(*redisStore); ok {
-		r.extendLabelStateExpiry(key, ttl)
+		r.expireLabelState(key, ttl)
 		return
 	}
 	c.mu.Lock()

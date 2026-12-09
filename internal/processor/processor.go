@@ -1410,16 +1410,52 @@ func (p *Processor) resolveHeadEpochs(ctx context.Context, owner, repo string, p
 	return out, nil
 }
 
-// backfillHeadScopes adds the Kustomizations with an outcome on pr's visit to
-// the head's set, leaving entries already there (a retirement included) as
-// they are. Best-effort: a later skipped event retries.
-func (p *Processor) backfillHeadScopes(owner, repo string, pr bridgegithub.PRInfo) {
-	for scope := range p.dedupe.ScopeOutcomes(owner, repo, pr.Number, pr.AdmissionKey()) {
-		if err := p.dedupe.BackfillHeadScope(owner, repo, pr.Number, pr.HeadSHA, scope, p.scopeOutcomeTTL()); err != nil {
-			p.logger.Debug("head Kustomization backfill failed; a later event retries",
-				"owner", owner, "repo", repo, "pr", pr.Number, "head_sha", pr.HeadSHA, "kustomization", scope, "error", err.Error())
-			return
+// fillHeadScopes completes the head's set from the outcomes recorded under
+// visitKey (one of the head's visits) and returns the set. It is how heads
+// analysed before the set existed get one, and how a delivery's failed write
+// of it is repaired. A Kustomization whose outcome record there is its own
+// removal goes in as retired, so it isn't waited for. A head without a set
+// gets the whole one in a single write, so it can't be left partial and
+// then trusted; entries of a set already there are left as they are, since
+// a report or retirement since is newer than the outcomes. The error is the
+// backend's: a read error wraps errHeadScopesUnreadable. onlyWithoutSet
+// leaves a set already there untouched.
+func (p *Processor) fillHeadScopes(owner, repo string, pr bridgegithub.PRInfo, visitKey string, onlyWithoutSet bool) (map[string]bool, error) {
+	set, err := p.dedupe.ReadHeadScopes(owner, repo, pr.Number, pr.HeadSHA)
+	if err != nil {
+		return nil, fmt.Errorf("%w: %w", errHeadScopesUnreadable, err)
+	}
+	if onlyWithoutSet && len(set) > 0 {
+		return set, nil
+	}
+	missing := map[string]bool{}
+	for scope := range p.dedupe.ScopeOutcomes(owner, repo, pr.Number, visitKey) {
+		if _, ok := set[scope]; ok {
+			continue
 		}
+		ns, name, _ := strings.Cut(scope, "/")
+		rec, ok := p.dedupe.LastPROutcome(ns, name, pr.Number, visitKey)
+		missing[scope] = ok && rec == outcomeRecordSelfRemoval
+	}
+	if len(missing) == 0 {
+		return set, nil
+	}
+	if err := p.dedupe.WriteHeadScopes(owner, repo, pr.Number, pr.HeadSHA, missing, len(set) > 0, p.scopeOutcomeTTL()); err != nil {
+		return nil, err
+	}
+	for scope, retired := range missing {
+		set[scope] = retired
+	}
+	return set, nil
+}
+
+// backfillHeadScopes fills the head's set from the outcomes of pr's visit (see
+// fillHeadScopes), on events skipped for the head. Best-effort: a later
+// skipped event retries.
+func (p *Processor) backfillHeadScopes(owner, repo string, pr bridgegithub.PRInfo) {
+	if _, err := p.fillHeadScopes(owner, repo, pr, pr.AdmissionKey(), false); err != nil {
+		p.logger.Debug("head Kustomization backfill failed; a later event retries",
+			"owner", owner, "repo", repo, "pr", pr.Number, "head_sha", pr.HeadSHA, "error", err.Error())
 	}
 }
 
@@ -1436,29 +1472,24 @@ var errHeadScopesUnreadable = errors.New("head's Kustomizations unreadable")
 // its flux-success must wait for their reports too. The set is per head, not
 // per visit, so a visit that ended before all of them reported doesn't shrink
 // it, and a Kustomization the head retired (it reported its own removal) is
-// already gone from it. The new visit's outcomes stay empty. A head never
-// visited has an empty set and costs one read.
+// marked so and left off. The new visit's outcomes stay empty. A head never
+// visited has an empty set and costs two reads.
 func (p *Processor) relistHeadScopes(owner, repo string, pr bridgegithub.PRInfo) error {
 	if !p.cfg.PRLabelEnabled {
 		return nil
 	}
-	scopes, recorded, err := p.dedupe.ReadHeadScopes(owner, repo, pr.Number, pr.HeadSHA)
+	// A head analysed before the set existed has outcomes only under the
+	// plain head key (its visits then), so a head without a set gets one from
+	// them first. A head with one keeps it: a de-scope since dropped the
+	// Kustomization from the set, but not from those older outcomes.
+	set, err := p.fillHeadScopes(owner, repo, pr, pr.HeadSHA, true)
 	if err != nil {
-		return fmt.Errorf("%w: %w", errHeadScopesUnreadable, err)
+		return err
 	}
-	if !recorded {
-		// A head analysed before the set existed: its outcomes under the
-		// plain head key (its visits then) name its Kustomizations, less one
-		// that reported its own removal.
-		for scope := range p.dedupe.ScopeOutcomes(owner, repo, pr.Number, pr.HeadSHA) {
-			ns, name, _ := strings.Cut(scope, "/")
-			if rec, ok := p.dedupe.LastPROutcome(ns, name, pr.Number, pr.HeadSHA); ok && rec == outcomeRecordSelfRemoval {
-				continue
-			}
-			scopes = append(scopes, scope)
+	for scope, retired := range set {
+		if retired {
+			continue
 		}
-	}
-	for _, scope := range scopes {
 		if err := p.dedupe.ListPRScope(owner, repo, pr.Number, scope, p.scopeOutcomeTTL()); err != nil {
 			return err
 		}

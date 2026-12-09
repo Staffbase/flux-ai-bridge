@@ -15,7 +15,7 @@
 package dedupe_test
 
 import (
-	"slices"
+	"maps"
 	"strconv"
 	"testing"
 	"time"
@@ -677,25 +677,24 @@ func TestPRHeadEpoch_ExpiryIsNeverShortened(t *testing.T) {
 	}
 }
 
-// A head's expected Kustomizations are kept per head, across visits, until
-// the head de-scopes or retires them. A backfill adds only what isn't there,
-// so it can't bring back a retired one, while a report can. An unreadable set
-// reports the backend error.
+// A head's set is kept per head, across visits, until the head de-scopes or
+// retires a Kustomization. Filling it only where entries are absent can't
+// bring back a retired one, while a report can. An unreadable set reports the
+// backend error.
 func TestHeadScopes_KeptPerHeadUntilDropped(t *testing.T) {
 	r, mr := newRedis(t)
 	for name, c := range map[string]*dedupe.Cache{"memory": dedupe.NewNoExpiry(16), "redis": r} {
 		t.Run(name, func(t *testing.T) {
-			read := func(head string) ([]string, bool) {
+			read := func(head string) map[string]bool {
 				t.Helper()
-				got, recorded, err := c.ReadHeadScopes("o", "r", 42, head)
+				got, err := c.ReadHeadScopes("o", "r", 42, head)
 				if err != nil {
 					t.Fatalf("ReadHeadScopes(%s): %v", head, err)
 				}
-				slices.Sort(got)
-				return got, recorded
+				return got
 			}
-			if _, recorded := read("h1"); recorded {
-				t.Fatal("a head never seen has a set")
+			if got := read("h1"); len(got) != 0 {
+				t.Fatalf("a head never seen has a set: %v", got)
 			}
 			_ = c.AddHeadScope("o", "r", 42, "H1", "ns/api", 0)
 			_ = c.AddHeadScope("o", "r", 42, "h1", "ns/web", 0)
@@ -708,23 +707,49 @@ func TestHeadScopes_KeptPerHeadUntilDropped(t *testing.T) {
 			if err := c.RetireHeadScope("o", "r", 42, "h1", "ns/old", 0); err != nil {
 				t.Fatalf("RetireHeadScope: %v", err)
 			}
-			_ = c.BackfillHeadScope("o", "r", 42, "h1", "ns/old", 0) // retired stays retired
-			_ = c.BackfillHeadScope("o", "r", 42, "h1", "ns/db", 0)
-			if got, _ := read("h1"); !slices.Equal(got, []string{"ns/api", "ns/db", "ns/web"}) {
-				t.Errorf("ReadHeadScopes(h1) = %v, want [ns/api ns/db ns/web]", got)
+			if err := c.WriteHeadScopes("o", "r", 42, "h1", map[string]bool{"ns/old": false, "ns/db": true}, true, 0); err != nil {
+				t.Fatalf("WriteHeadScopes: %v", err)
 			}
-			if got, recorded := read("h2"); len(got) != 0 || recorded {
-				t.Errorf("ReadHeadScopes(h2) = %v (recorded %v), want none", got, recorded)
+			want := map[string]bool{"ns/api": false, "ns/web": false, "ns/old": true, "ns/db": true}
+			if got := read("h1"); !maps.Equal(got, want) {
+				t.Errorf("ReadHeadScopes(h1) = %v, want %v", got, want)
+			}
+			if got := read("h2"); len(got) != 0 {
+				t.Errorf("ReadHeadScopes(h2) = %v, want none", got)
 			}
 			_ = c.AddHeadScope("o", "r", 42, "h1", "ns/old", 0) // it reported after all
-			if got, _ := read("h1"); !slices.Contains(got, "ns/old") {
+			if got := read("h1"); got["ns/old"] {
 				t.Errorf("a report didn't replace the retirement: %v", got)
 			}
 		})
 	}
 	mr.SetError("LOADING")
-	if _, _, err := r.ReadHeadScopes("o", "r", 42, "h1"); err == nil {
+	if _, err := r.ReadHeadScopes("o", "r", 42, "h1"); err == nil {
 		t.Error("ReadHeadScopes on an outage returned no error")
+	}
+}
+
+// Label state (a head's outcomes, the PR roster, a head's set) is only ever
+// given a longer expiry: after DEDUPE_PR_REEVAL_TTL is lowered, writes and
+// renewals under the shorter setting must not let it lapse before the
+// admission marks written under the longer one, which keep heads skipped and
+// rely on it.
+func TestLabelState_ExpiryIsNeverShortened(t *testing.T) {
+	c, mr := newRedis(t)
+	long, short := 30*24*time.Hour, 7*24*time.Hour
+	c.PutScopeOutcome("o", "r", 42, "h1", "ns/api", "success", long)
+	c.AddPRScope("o", "r", 42, "ns/api", long)
+	_ = c.AddHeadScope("o", "r", 42, "h1", "ns/api", long)
+
+	c.PutScopeOutcome("o", "r", 42, "h1", "ns/web", "success", short)
+	c.TouchScopeOutcomes("o", "r", 42, "h1", short)
+	c.AddPRScope("o", "r", 42, "ns/web", short)
+	c.TouchPRScopes("o", "r", 42, short)
+	_ = c.AddHeadScope("o", "r", 42, "h1", "ns/web", short)
+	for _, k := range mr.Keys() {
+		if got := mr.TTL(k); got != long {
+			t.Errorf("%s TTL = %v after shorter settings, want %v kept", k, got, long)
+		}
 	}
 }
 

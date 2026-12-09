@@ -259,38 +259,17 @@ func (r *redisStore) hsetScopeOutcome(key, field, outcome string, ttl time.Durat
 // hset is hsetScopeOutcome with the backend error, for callers that must
 // not carry on when the write didn't land.
 func (r *redisStore) hset(key, field, value string, ttl time.Duration) error {
-	ctx, cancel := r.ctx()
-	defer cancel()
-	rk := r.labelKeyOf(key)
-	pipe := r.client.Pipeline()
-	pipe.HSet(ctx, rk, field, value)
-	if ttl = r.bound(ttl); ttl > 0 {
-		pipe.Expire(ctx, rk, ttl)
-	}
-	_, err := pipe.Exec(ctx)
-	return err
+	return r.hsetFields(key, map[string]string{field: value}, false, ttl)
 }
 
-// hsetNX is hset that leaves a field already present as it is (HSETNX); the
-// expiry is renewed either way.
-func (r *redisStore) hsetNX(key, field, value string, ttl time.Duration) error {
-	ctx, cancel := r.ctx()
-	defer cancel()
-	rk := r.labelKeyOf(key)
-	pipe := r.client.Pipeline()
-	pipe.HSetNX(ctx, rk, field, value)
-	if ttl = r.bound(ttl); ttl > 0 {
-		pipe.Expire(ctx, rk, ttl)
-	}
-	_, err := pipe.Exec(ctx)
-	return err
-}
-
-// hsetKeepingExpiry writes a field of a label-state map and extends its expiry
-// to ttl, never shortening it: a key whose expiry is further out (set under
-// longer settings) keeps it, and one without an expiry stays without. A new
-// key gets ttl (none when the backstop turns ttl into "never expire").
-func (r *redisStore) hsetKeepingExpiry(key, field, value string, ttl time.Duration) error {
+// hsetFields writes fields to a label-state map, all in one HSET (atomic:
+// none or all land), or field by field with HSETNX when onlyIfAbsent. The
+// expiry is extended to ttl, never shortened: label state written under longer
+// settings (a lowered DEDUPE_PR_REEVAL_TTL) keeps its expiry, as do the
+// admission marks and other records that rely on it, and a map without an
+// expiry stays without. A new map gets ttl (none when the backstop turns ttl
+// into "never expire"). Costs a PTTL read before the write.
+func (r *redisStore) hsetFields(key string, fields map[string]string, onlyIfAbsent bool, ttl time.Duration) error {
 	ctx, cancel := r.ctx()
 	defer cancel()
 	rk := r.labelKeyOf(key)
@@ -299,16 +278,22 @@ func (r *redisStore) hsetKeepingExpiry(key, field, value string, ttl time.Durati
 		return err
 	}
 	pipe := r.client.Pipeline()
-	pipe.HSet(ctx, rk, field, value)
+	if onlyIfAbsent {
+		for f, v := range fields {
+			pipe.HSetNX(ctx, rk, f, v)
+		}
+	} else {
+		pipe.HSet(ctx, rk, fields)
+	}
 	r.extendExpiry(ctx, pipe, rk, left, ttl)
 	_, err = pipe.Exec(ctx)
 	return err
 }
 
-// extendLabelStateExpiry renews a label-state map's expiry like
-// expireLabelState, but never shortens it (see hsetKeepingExpiry); a missing
-// key stays missing. Best-effort.
-func (r *redisStore) extendLabelStateExpiry(key string, ttl time.Duration) {
+// expireLabelState renews a label-state map's expiry without changing the
+// map, never shortening it (see hsetFields); a missing key stays missing.
+// Best-effort.
+func (r *redisStore) expireLabelState(key string, ttl time.Duration) {
 	ctx, cancel := r.ctx()
 	defer cancel()
 	rk := r.labelKeyOf(key)
@@ -342,20 +327,6 @@ func (r *redisStore) extendExpiry(ctx context.Context, pipe redis.Pipeliner, rk 
 		pipe.Persist(ctx, rk) // "never expire" outlasts any expiry
 	case left == pttlMissing || left < ttl:
 		pipe.Expire(ctx, rk, ttl) // a new key, or a shorter expiry
-	}
-}
-
-// expireLabelState renews a label-state map's expiry (EXPIRE is a no-op on a
-// missing key). A ttl the backstop turns into "never expire" leaves it as is.
-func (r *redisStore) expireLabelState(key string, ttl time.Duration) {
-	if ttl = r.bound(ttl); ttl <= 0 {
-		return
-	}
-	ctx, cancel := r.ctx()
-	defer cancel()
-	if err := r.client.Expire(ctx, r.labelKeyOf(key), ttl).Err(); err != nil {
-		slog.Default().Warn("dedupe: redis EXPIRE label-state failed (best-effort)",
-			"key", key, "error", err.Error())
 	}
 }
 
