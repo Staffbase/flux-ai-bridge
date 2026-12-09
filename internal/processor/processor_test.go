@@ -1178,7 +1178,7 @@ func TestResolveHeadEpochs_ConcurrentReturnAgreesOnTheVisit(t *testing.T) {
 	ctx := context.Background()
 	looked := []bridgegithub.PRInfo{{Number: 42, State: "open", HeadSHA: "h1"}}
 
-	cache.SetPRHeadEpoch("owner", "repo", 42, "h2", "", 0)
+	_ = cache.SetPRHeadEpoch("owner", "repo", 42, "h2", "", 0)
 	first := proc.resolveHeadEpochs(ctx, "owner", "repo", looked)
 	if len(first) != 1 || first[0].Epoch == "" {
 		t.Fatalf("the return to h1 = %+v, want one PR with a new epoch", first)
@@ -1187,13 +1187,97 @@ func TestResolveHeadEpochs_ConcurrentReturnAgreesOnTheVisit(t *testing.T) {
 		t.Fatalf("reconcileLabels: %v", err)
 	}
 
-	cache.SetPRHeadEpoch("owner", "repo", 42, "h2", "", 0) // the second worker read the same visit
+	_ = cache.SetPRHeadEpoch("owner", "repo", 42, "h2", "", 0) // the second worker read the same visit
 	second := proc.resolveHeadEpochs(ctx, "owner", "repo", looked)
 	if len(second) != 1 || second[0].Epoch != first[0].Epoch {
 		t.Fatalf("second worker's visit = %+v, want the first worker's epoch %q", second, first[0].Epoch)
 	}
 	if got := cache.ScopeOutcomes("owner", "repo", 42, second[0].AdmissionKey()); got["default/apps"] != string(bridgegithub.OutcomeSuccess) {
 		t.Errorf("visit outcomes after the second worker = %v, want the delivered apps outcome kept", got)
+	}
+}
+
+// A worker that confirms a head change while another worker records a newer
+// visit for the same head starts over from that visit instead of
+// overwriting it with its own, older view.
+func TestResolveHeadEpochs_NewerVisitRecordedMeanwhileIsKept(t *testing.T) {
+	cache := dedupe.NewNoExpiry(16)
+	commenterMock := &fakeCommenter{prNumber: 42, prState: "open", prHeadSHA: "h1"}
+	cfg := &config.Config{GitHubRepo: "owner/repo", LLMProvider: "none", PRLabelEnabled: true}
+	proc := New(cfg, &fakeMCPClient{}, nil, nil, commenterMock, nil, cache, slog.Default())
+	_ = cache.SetPRHeadEpoch("owner", "repo", 42, "h2", "", 0)
+	commenterMock.onLiveHead = func() {
+		_ = cache.SetPRHeadEpoch("owner", "repo", 42, "h1", "newer", 0)
+	}
+
+	got := proc.resolveHeadEpochs(context.Background(), "owner", "repo", []bridgegithub.PRInfo{{Number: 42, State: "open", HeadSHA: "h1"}})
+	if len(got) != 1 || got[0].Epoch != "newer" {
+		t.Fatalf("resolved visit = %+v, want the visit recorded meanwhile (epoch newer)", got)
+	}
+	if _, epoch, _, _ := cache.PRHeadEpoch("owner", "repo", 42); epoch != "newer" {
+		t.Errorf("recorded epoch = %q, want the newer visit kept", epoch)
+	}
+}
+
+// A head change whose visit can't be recorded isn't analysed: unrecorded, a
+// later return to the previous head would look like that head's old visit.
+func TestResolveHeadEpochs_UnrecordedVisitSkipsThePR(t *testing.T) {
+	cache, mr := newRedisDedupe(t)
+	commenterMock := &fakeCommenter{prNumber: 42, prState: "open", prHeadSHA: "h2"}
+	cfg := &config.Config{GitHubRepo: "owner/repo", LLMProvider: "none", PRLabelEnabled: true}
+	proc := New(cfg, &fakeMCPClient{}, nil, nil, commenterMock, nil, cache, slog.Default())
+	if err := cache.SetPRHeadEpoch("owner", "repo", 42, "h1", "", 0); err != nil {
+		t.Fatalf("SetPRHeadEpoch: %v", err)
+	}
+	commenterMock.onLiveHead = func() { mr.SetError("LOADING simulated outage") }
+
+	if got := proc.resolveHeadEpochs(context.Background(), "owner", "repo", []bridgegithub.PRInfo{{Number: 42, State: "open", HeadSHA: "h2"}}); len(got) != 0 {
+		t.Fatalf("resolved = %+v, want the PR skipped while its visit can't be recorded", got)
+	}
+}
+
+// An analysis of an earlier visit that finishes after the PR came back to the
+// head must not touch the current visit's comment: neither replace it nor,
+// with a healthy outcome and COMMENT_ON_SUCCESS=false, remove it.
+func TestDeliver_SupersededVisitLeavesTheComment(t *testing.T) {
+	for _, suppress := range []bool{false, true} {
+		t.Run(fmt.Sprintf("suppress=%v", suppress), func(t *testing.T) {
+			cache := dedupe.NewNoExpiry(16)
+			commenterMock := &fakeCommenter{prNumber: 42, prState: "open", prHeadSHA: "h1"}
+			cfg := &config.Config{GitHubRepo: "owner/repo", LLMProvider: "none", PRLabelEnabled: true}
+			proc := New(cfg, &fakeMCPClient{}, nil, nil, commenterMock, nil, cache, slog.Default())
+			_ = cache.SetPRHeadEpoch("owner", "repo", 42, "h1", "e2", 0) // the return's visit
+
+			d := prDelivery{owner: "owner", repo: "repo", ns: "default", name: "apps", body: "stale", outcome: bridgegithub.OutcomeSuccess, suppress: suppress}
+			oldVisit := []bridgegithub.PRInfo{{Number: 42, State: "open", HeadSHA: "h1"}}
+			if _, err := proc.deliver(context.Background(), d, oldVisit, map[int]bool{}); err != nil {
+				t.Fatalf("deliver: %v", err)
+			}
+			if len(commenterMock.posts) != 0 || len(commenterMock.removeCalls) != 0 || len(commenterMock.labelCalls) != 0 {
+				t.Errorf("a superseded visit touched the PR: posts %d, removes %d, labels %d",
+					len(commenterMock.posts), len(commenterMock.removeCalls), len(commenterMock.labelCalls))
+			}
+		})
+	}
+}
+
+// A de-scope of an earlier visit that resumes after the PR came back to the
+// head writes no label, so it must keep its retry marker for the current
+// visit's next event.
+func TestDescopeLabel_SupersededVisitKeepsTheRetryMarker(t *testing.T) {
+	cache := dedupe.NewNoExpiry(16)
+	commenterMock := &fakeCommenter{prNumber: 42, prState: "open", prHeadSHA: "h1"}
+	cfg := &config.Config{GitHubRepo: "owner/repo", LLMProvider: "none", PRLabelEnabled: true}
+	proc := New(cfg, &fakeMCPClient{}, nil, nil, commenterMock, nil, cache, slog.Default())
+	cache.AddPRScope("owner", "repo", 42, "default/gone", 0)
+	_ = cache.SetPRHeadEpoch("owner", "repo", 42, "h1", "e2", 0) // the return's visit
+
+	proc.descopeLabel(context.Background(), "owner", "repo", bridgegithub.PRInfo{Number: 42, State: "open", HeadSHA: "h1"}, "default/gone")
+	if len(commenterMock.labelCalls) != 0 {
+		t.Fatalf("a superseded visit wrote labels: %+v", commenterMock.labelCalls)
+	}
+	if _, descoping, err := cache.ReadPRScopeState("owner", "repo", 42, "default/gone"); err != nil || !descoping {
+		t.Errorf("de-scope marker = %v (err %v), want it kept for the retry", descoping, err)
 	}
 }
 
@@ -1207,7 +1291,7 @@ func TestReconcileLabels_SupersededVisitWritesNothing(t *testing.T) {
 	proc := New(cfg, &fakeMCPClient{}, nil, nil, commenterMock, nil, cache, slog.Default())
 	ctx := context.Background()
 
-	cache.SetPRHeadEpoch("owner", "repo", 42, "h1", "e2", 0) // the return's visit
+	_ = cache.SetPRHeadEpoch("owner", "repo", 42, "h1", "e2", 0) // the return's visit
 	oldVisit := bridgegithub.PRInfo{Number: 42, State: "open", HeadSHA: "h1"}
 	if err := proc.reconcileLabels(ctx, "owner", "repo", "default/apps", oldVisit, bridgegithub.OutcomeSuccess); err != nil {
 		t.Fatalf("reconcileLabels: %v", err)
@@ -2387,10 +2471,16 @@ type fakeCommenter struct {
 	// never stale unless a test says so. liveHeadCalls counts the reads.
 	liveHeadSHA   string
 	liveHeadCalls int
+	// onLiveHead, when set, runs inside LivePRHead: a test's hook for what
+	// another worker does while this one confirms the head.
+	onLiveHead func()
 }
 
 func (f *fakeCommenter) LivePRHead(_ context.Context, _, _ string, prNumber int) (string, error) {
 	f.liveHeadCalls++
+	if f.onLiveHead != nil {
+		f.onLiveHead()
+	}
 	if f.liveHeadSHA != "" {
 		return f.liveHeadSHA, nil
 	}

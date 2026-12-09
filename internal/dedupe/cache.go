@@ -595,24 +595,24 @@ func (c *Cache) PRHeadEpoch(owner, repo string, pr int) (head, epoch string, ok 
 	return head, epoch, true, nil
 }
 
-// SetPRHeadEpoch records head as the PR's live head, visited in epoch.
-// Best-effort: a lost write only means the next event confirms the head again.
-func (c *Cache) SetPRHeadEpoch(owner, repo string, pr int, head, epoch string, ttl time.Duration) {
+// SetPRHeadEpoch records head as the PR's live head, visited in epoch. The
+// error is the backend's: a visit that isn't recorded would let a later return
+// to the previous head look like the same visit, so the caller must not
+// analyse under it.
+func (c *Cache) SetPRHeadEpoch(owner, repo string, pr int, head, epoch string, ttl time.Duration) error {
 	if c == nil || c.s == nil {
-		return
+		return nil
 	}
 	key := headEpochKey(owner, repo, pr)
 	if r, ok := c.s.(*redisStore); ok {
-		if err := r.hset(key, "v", head+"|"+epoch, ttl); err != nil {
-			slog.Default().Warn("dedupe: redis HSET head epoch failed (best-effort)", "key", key, "error", err.Error())
-		}
-		return
+		return r.hset(key, "v", head+"|"+epoch, ttl)
 	}
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	if c.labels != nil {
 		c.labels.Add(key, map[string]string{"v": head + "|" + epoch})
 	}
+	return nil
 }
 
 // TouchPRScopes renews the expiry of a PR's roster without changing it, pending

@@ -1050,6 +1050,16 @@ func (p *Processor) deliver(ctx context.Context, d prDelivery, prs []bridgegithu
 	// applies to the marks of PRs whose labels failed (not kept).
 	var labelCooldown time.Duration
 	for _, pr := range prs {
+		if p.visitSuperseded(owner, repo, pr) {
+			// The PR left this head and came back while this analysis ran: it
+			// describes the cluster before the return, so it must neither
+			// replace nor remove the comment of the current visit, nor label.
+			// The mark is kept: this visit is over, nothing retries it.
+			p.logger.Info("skipping PR delivery: the PR returned to this head since this analysis started",
+				"owner", owner, "repo", repo, "pr", pr.Number, "head_sha", pr.HeadSHA, "kustomization", scope)
+			keepMark[pr.Number] = true
+			continue
+		}
 		if d.suppress {
 			// Healthy + COMMENT_ON_SUCCESS=false: post nothing, and clear any
 			// stale comment from an earlier failing run (cache-guarded → a
@@ -1266,9 +1276,9 @@ func (p *Processor) reconcileLabels(ctx context.Context, owner, repo, scope stri
 	// (a new push) knows this scope is expected before declaring success.
 	p.dedupe.AddPRScope(owner, repo, pr.Number, scope, p.scopeOutcomeTTL())
 	err := p.applyPRLabel(ctx, owner, repo, pr, outcome)
-	if errors.Is(err, bridgegithub.ErrPRHeadMoved) {
-		// This head's outcome is recorded; the label belongs to the head the
-		// PR moved to, whose own events write it. Nothing to retry here.
+	if errors.Is(err, bridgegithub.ErrPRHeadMoved) || errors.Is(err, errVisitSuperseded) {
+		// This head's outcome is recorded; the label belongs to the head (or
+		// visit) the PR moved to, whose own events write it. Nothing to retry.
 		return nil
 	}
 	return err
@@ -1289,8 +1299,7 @@ func (p *Processor) reconcileLabels(ctx context.Context, owner, repo, scope stri
 //
 // The epoch is derived from the visit it follows (nextHeadEpoch), so workers
 // and replicas that handle events of the same return concurrently agree on
-// it without a lock, and a lost epoch write is redone identically by the next
-// event.
+// it without a lock.
 //
 // The PR lookup is cached and can name a head the PR has left, which would
 // read as a return. So a head that differs from the one recorded for the PR
@@ -1300,9 +1309,18 @@ func (p *Processor) reconcileLabels(ctx context.Context, owner, repo, scope stri
 // events of the live head report it. A head's first recorded visit keeps an
 // empty epoch, so the bridge's existing records still apply after an upgrade.
 //
-// A dedupe backend error keeps the PR with an empty epoch: admission reads the
-// same backend, fails closed and reports the outage. An error reading the live
-// head drops the PR from this event; a later event retries.
+// A dedupe backend error reading the visit keeps the PR with an empty epoch:
+// admission reads the same backend, fails closed and reports the outage. An
+// error reading the live head, or recording the visit, drops the PR from this
+// event; a later event retries. A visit that isn't recorded would let a later
+// return to the previous head look like this same visit.
+//
+// The record is read again right before it is written, and the resolution
+// starts over if another worker changed it meanwhile (the live-head read takes
+// a GitHub round trip), so a delayed worker doesn't overwrite a newer visit.
+// Without a compare-and-set (no scripts or transactions on the backend), the
+// remaining window is the one backend round trip between that read and the
+// write, and needs two head changes within it.
 func (p *Processor) resolveHeadEpochs(ctx context.Context, owner, repo string, prs []bridgegithub.PRInfo) []bridgegithub.PRInfo {
 	out := make([]bridgegithub.PRInfo, 0, len(prs))
 	for _, pr := range prs {
@@ -1310,38 +1328,74 @@ func (p *Processor) resolveHeadEpochs(ctx context.Context, owner, repo string, p
 			out = append(out, pr)
 			continue
 		}
+		if resolved, ok := p.resolveHeadEpoch(ctx, owner, repo, pr); ok {
+			out = append(out, resolved)
+		}
+	}
+	return out
+}
+
+// headVisitAttempts bounds how often resolveHeadEpoch starts over because
+// another worker changed the PR's recorded visit while it confirmed the head.
+const headVisitAttempts = 3
+
+// resolveHeadEpoch is resolveHeadEpochs for one open PR; ok is false when the
+// PR is dropped from this event.
+func (p *Processor) resolveHeadEpoch(ctx context.Context, owner, repo string, pr bridgegithub.PRInfo) (bridgegithub.PRInfo, bool) {
+	confirmed := false
+	for range headVisitAttempts {
 		head, epoch, known, err := p.dedupe.PRHeadEpoch(owner, repo, pr.Number)
-		switch {
-		case err != nil:
+		if err != nil {
 			// Admission (MarkPRIfNew) reads the same backend: it fails closed
 			// and reports the outage, so leave the PR to it.
 			p.logger.Warn("PR head visit unreadable; leaving the PR to admission",
 				"owner", owner, "repo", repo, "pr", pr.Number, "head_sha", pr.HeadSHA, "error", err.Error())
-		case !known:
-			p.dedupe.SetPRHeadEpoch(owner, repo, pr.Number, pr.HeadSHA, "", 0)
-		case strings.EqualFold(head, pr.HeadSHA):
-			pr.Epoch = epoch
-		default:
-			live, lerr := p.commenter.LivePRHead(ctx, owner, repo, pr.Number)
-			if lerr != nil {
-				p.logger.Warn("skipping PR: its live head can't be read to confirm a head change",
-					"owner", owner, "repo", repo, "pr", pr.Number, "head_sha", pr.HeadSHA, "error", lerr.Error())
-				continue
-			}
-			if live != "" && !strings.EqualFold(live, pr.HeadSHA) {
-				p.logger.Info("skipping PR: the PR lookup is stale, the PR head moved on",
-					"owner", owner, "repo", repo, "pr", pr.Number, "head_sha", pr.HeadSHA, "live_head", live)
-				metrics.PRsSkipped.WithLabelValues("stale_head").Inc()
-				continue
-			}
-			pr.Epoch = nextHeadEpoch(head, epoch, pr.HeadSHA)
-			p.dedupe.SetPRHeadEpoch(owner, repo, pr.Number, pr.HeadSHA, pr.Epoch, 0)
-			p.logger.Info("PR head changed; this visit to the head is analysed afresh",
-				"owner", owner, "repo", repo, "pr", pr.Number, "head_sha", pr.HeadSHA, "previous_head", head, "epoch", pr.Epoch)
+			return pr, true
 		}
-		out = append(out, pr)
+		if known && strings.EqualFold(head, pr.HeadSHA) {
+			pr.Epoch = epoch
+			return pr, true
+		}
+		next := "" // a head's first recorded visit keeps the plain head key
+		if known {
+			if !confirmed {
+				live, lerr := p.commenter.LivePRHead(ctx, owner, repo, pr.Number)
+				if lerr != nil {
+					p.logger.Warn("skipping PR: its live head can't be read to confirm a head change",
+						"owner", owner, "repo", repo, "pr", pr.Number, "head_sha", pr.HeadSHA, "error", lerr.Error())
+					return pr, false
+				}
+				if live != "" && !strings.EqualFold(live, pr.HeadSHA) {
+					p.logger.Info("skipping PR: the PR lookup is stale, the PR head moved on",
+						"owner", owner, "repo", repo, "pr", pr.Number, "head_sha", pr.HeadSHA, "live_head", live)
+					metrics.PRsSkipped.WithLabelValues("stale_head").Inc()
+					return pr, false
+				}
+				confirmed = true
+			}
+			next = nextHeadEpoch(head, epoch, pr.HeadSHA)
+		}
+		// Re-read: another worker may have recorded a visit while this one
+		// confirmed the head; start over from it instead of overwriting it.
+		h2, e2, k2, err := p.dedupe.PRHeadEpoch(owner, repo, pr.Number)
+		if err == nil && (k2 != known || h2 != head || e2 != epoch) {
+			continue
+		}
+		if err := p.dedupe.SetPRHeadEpoch(owner, repo, pr.Number, pr.HeadSHA, next, 0); err != nil {
+			p.logger.Warn("skipping PR: its head visit can't be recorded",
+				"owner", owner, "repo", repo, "pr", pr.Number, "head_sha", pr.HeadSHA, "error", err.Error())
+			return pr, false
+		}
+		pr.Epoch = next
+		if known {
+			p.logger.Info("PR head changed; this visit to the head is analysed afresh",
+				"owner", owner, "repo", repo, "pr", pr.Number, "head_sha", pr.HeadSHA, "previous_head", head, "epoch", next)
+		}
+		return pr, true
 	}
-	return out
+	p.logger.Warn("skipping PR: its head visit kept changing while it was resolved",
+		"owner", owner, "repo", repo, "pr", pr.Number, "head_sha", pr.HeadSHA)
+	return pr, false
 }
 
 // nextHeadEpoch derives the epoch of a visit to head from the visit it
@@ -1352,6 +1406,11 @@ func nextHeadEpoch(prevHead, prevEpoch, head string) string {
 	sum := sha256.Sum256([]byte(strings.ToLower(prevHead) + "|" + prevEpoch + "|" + strings.ToLower(head)))
 	return hex.EncodeToString(sum[:8])
 }
+
+// errVisitSuperseded is applyPRLabel's answer for a visit the PR has replaced
+// (see visitSuperseded): no label was written, so a de-scope keeps its retry
+// marker for the current visit's next event.
+var errVisitSuperseded = errors.New("PR returned to this head since the analysis started")
 
 // visitSuperseded reports whether pr's head visit was replaced by a later
 // visit to the same head (the PR left the head and came back). An analysis of
@@ -1428,7 +1487,8 @@ func (p *Processor) reassertPRLabel(ctx context.Context, owner, repo string, pr 
 // an empty roster is trivially "covered", so that path also labels eagerly.
 //
 // A visit the PR has since replaced by a return to the same head writes
-// nothing (visitSuperseded); the current visit's events label the head.
+// nothing and returns errVisitSuperseded; the current visit's events label
+// the head.
 func (p *Processor) applyPRLabel(ctx context.Context, owner, repo string, pr bridgegithub.PRInfo, fallback bridgegithub.Outcome) error {
 	prNumber, headSHA := pr.Number, pr.HeadSHA
 	mu := &p.labelLocks[labelLockIndex(owner, repo, prNumber)]
@@ -1437,7 +1497,7 @@ func (p *Processor) applyPRLabel(ctx context.Context, owner, repo string, pr bri
 	if p.visitSuperseded(owner, repo, pr) {
 		p.logger.Info("skipping PR label write: the PR returned to this head since this analysis started",
 			"owner", owner, "repo", repo, "pr", prNumber, "head_sha", headSHA, "epoch", pr.Epoch)
-		return nil
+		return errVisitSuperseded
 	}
 	agg, skip, rosterErr := p.prLabelAggregate(owner, repo, pr, fallback, true)
 	if skip {

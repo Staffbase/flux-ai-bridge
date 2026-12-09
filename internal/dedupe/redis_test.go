@@ -626,8 +626,8 @@ func TestPRHeadEpoch_RoundTrip(t *testing.T) {
 			if _, _, ok, err := c.PRHeadEpoch("o", "r", 42); ok || err != nil {
 				t.Fatalf("PRHeadEpoch before any visit = (ok %v, err %v), want nothing recorded", ok, err)
 			}
-			c.SetPRHeadEpoch("o", "r", 42, "h1", "", 0)
-			c.SetPRHeadEpoch("o", "r", 42, "h2", "e1", 0)
+			_ = c.SetPRHeadEpoch("o", "r", 42, "h1", "", 0)
+			_ = c.SetPRHeadEpoch("o", "r", 42, "h2", "e1", 0)
 			if head, epoch, ok, err := c.PRHeadEpoch("o", "r", 42); !ok || err != nil || head != "h2" || epoch != "e1" {
 				t.Fatalf("PRHeadEpoch = (%q, %q, %v, %v), want the latest visit (h2, e1)", head, epoch, ok, err)
 			}
