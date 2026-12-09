@@ -564,3 +564,70 @@ func TestProcess_SelfRemovalLabelCooldownSurvivesNormalDelivery(t *testing.T) {
 		t.Fatalf("PR 42 mark TTL after its rate-limited label = %s, want the %s Retry-After", got, retryAfter)
 	}
 }
+
+// labelStateKeyTTL returns the TTL of PR 42's scope→outcome map for head h1.
+func labelStateKeyTTL(t *testing.T, mr *miniredis.Miniredis) time.Duration {
+	t.Helper()
+	const key = "p:label:owner/repo:pr42:h1"
+	if !mr.Exists(key) {
+		t.Fatalf("no scope outcomes stored under %s; keys: %v", key, mr.Keys())
+	}
+	return mr.TTL(key)
+}
+
+// A skipped head's label is re-asserted from its scope outcomes, so they must
+// outlive the admission mark that keeps it skipped. With re-eval off the mark
+// lives until the persistence backstop; outcomes kept only labelStateTTL would
+// leave a PR that returns to the head later with nothing to re-assert from,
+// and the head is never re-analysed.
+func TestProcess_ScopeOutcomesLiveAsLongAsTheAdmissionMark(t *testing.T) {
+	cache, mr := newRedisDedupe(t)
+	cache.WithMaxTTL(720 * time.Hour)
+	mcpMock := &fakeMCPClient{
+		data:      []byte(kustomizationOneInventoryEntry),
+		resources: map[string][]byte{"v1|ConfigMap|any|default": []byte(healthyConfigMapYAML)},
+	}
+	commenterMock := &fakeCommenter{prNumber: 42, prState: "open", prHeadSHA: "h1"}
+	cfg := &config.Config{
+		GitHubRepo: "owner/repo", LLMProvider: "none", PRLabelEnabled: true,
+		ReadinessPollInterval: time.Millisecond, ReadinessPollTimeout: 10 * time.Millisecond,
+	}
+	proc := New(cfg, mcpMock, readiness.NewChecker(mcpMock), nil, commenterMock, nil, cache, slog.Default())
+	event := eventv1.Event{InvolvedObject: corev1.ObjectReference{Kind: "Kustomization", Name: "apps", Namespace: "default"}}
+	if err := proc.Process(context.Background(), event, "srcrev"); err != nil {
+		t.Fatalf("Process: %v", err)
+	}
+	if got := labelStateKeyTTL(t, mr); got != 720*time.Hour {
+		t.Fatalf("scope outcomes TTL with re-eval off = %s, want the 720h backstop the admission mark has", got)
+	}
+}
+
+// A head whose events keep being skipped (a green head frozen for weeks) must
+// keep its scope outcomes: each skip renews them, so a push and a force-push
+// back after labelStateTTL still find what to re-assert from.
+func TestProcess_SkippedHeadRenewsItsScopeOutcomes(t *testing.T) {
+	cache, mr := newRedisDedupe(t)
+	cache.WithMaxTTL(720 * time.Hour)
+	mcpMock := &fakeMCPClient{
+		data:      []byte(kustomizationOneInventoryEntry),
+		resources: map[string][]byte{"v1|ConfigMap|any|default": []byte(healthyConfigMapYAML)},
+	}
+	commenterMock := &fakeCommenter{prNumber: 42, prState: "open", prHeadSHA: "h1"}
+	cfg := &config.Config{
+		GitHubRepo: "owner/repo", LLMProvider: "none", PRLabelEnabled: true,
+		ReadinessPollInterval: time.Millisecond, ReadinessPollTimeout: 10 * time.Millisecond,
+		DedupePRReEvalTTL: 30 * 24 * time.Hour, // keeps the head on the "already analysed" skip
+	}
+	proc := New(cfg, mcpMock, readiness.NewChecker(mcpMock), nil, commenterMock, nil, cache, slog.Default())
+	event := eventv1.Event{InvolvedObject: corev1.ObjectReference{Kind: "Kustomization", Name: "apps", Namespace: "default"}}
+	if err := proc.Process(context.Background(), event, "srcrev"); err != nil {
+		t.Fatalf("Process: %v", err)
+	}
+	mr.FastForward(6 * 24 * time.Hour)
+	if err := proc.Process(context.Background(), event, "srcrev"); err != nil {
+		t.Fatalf("skipped Process: %v", err)
+	}
+	if got := labelStateKeyTTL(t, mr); got != labelStateTTL {
+		t.Fatalf("scope outcomes TTL after a skip = %s, want renewed to %s", got, labelStateTTL)
+	}
+}

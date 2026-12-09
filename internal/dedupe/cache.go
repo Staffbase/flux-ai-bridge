@@ -452,6 +452,20 @@ func (c *Cache) PutScopeOutcome(owner, repo string, pr int, headSHA, scope, outc
 	c.labels.Add(key, next)
 }
 
+// TouchScopeOutcomes renews the expiry of a PR-head's scope→outcome map
+// without writing a value, so a head whose events keep being skipped keeps the
+// outcomes its label is re-asserted from, and a concurrent delivery's newer
+// outcome is never overwritten. A missing map stays missing. Best-effort; the
+// in-memory map has no expiry.
+func (c *Cache) TouchScopeOutcomes(owner, repo string, pr int, headSHA string, ttl time.Duration) {
+	if c == nil || c.s == nil {
+		return
+	}
+	if r, ok := c.s.(*redisStore); ok {
+		r.expireLabelState(labelStateKey(owner, repo, pr, headSHA), ttl)
+	}
+}
+
 // RemoveScopeOutcome drops a Kustomization scope from a PR-head's map (used when
 // a PR no longer touches that Kustomization). Returns true if the scope was
 // present, and the backend error, so a de-scope whose outcome stays can be

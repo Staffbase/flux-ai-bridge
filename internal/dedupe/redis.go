@@ -271,6 +271,20 @@ func (r *redisStore) hset(key, field, value string, ttl time.Duration) error {
 	return err
 }
 
+// expireLabelState renews a label-state map's expiry (EXPIRE is a no-op on a
+// missing key). A ttl the backstop turns into "never expire" leaves it as is.
+func (r *redisStore) expireLabelState(key string, ttl time.Duration) {
+	if ttl = r.bound(ttl); ttl <= 0 {
+		return
+	}
+	ctx, cancel := r.ctx()
+	defer cancel()
+	if err := r.client.Expire(ctx, r.labelKeyOf(key), ttl).Err(); err != nil {
+		slog.Default().Warn("dedupe: redis EXPIRE label-state failed (best-effort)",
+			"key", key, "error", err.Error())
+	}
+}
+
 func (r *redisStore) hdelScopeOutcome(key, field string) (bool, error) {
 	ctx, cancel := r.ctx()
 	defer cancel()

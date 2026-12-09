@@ -1212,10 +1212,24 @@ func (p *Processor) reEvalRecordTTL() time.Duration {
 }
 
 // labelStateTTL bounds the per-PR-head scope→outcome records that back label
-// aggregation. Refreshed on every event, so it only matters once a PR-head goes
-// quiet; generous enough to survive normal reconcile gaps, short enough that a
-// stale PR-head's record self-cleans from Redis.
+// aggregation. Refreshed on every event for the head (delivered or skipped),
+// so it only matters once a PR-head goes quiet; generous enough to survive
+// normal reconcile gaps, short enough that a stale PR-head's record self-cleans
+// from Redis.
 const labelStateTTL = 7 * 24 * time.Hour
+
+// scopeOutcomeTTL is how long a head's scope outcomes are kept. A skipped
+// head's label is re-asserted from them, so they must last as long as its
+// admission mark can keep it from being re-analysed. With re-eval on, the mark
+// lapses after the floor and a head whose records expired is analysed again,
+// so labelStateTTL is enough. With re-eval off, the mark lives until the
+// persistence backstop, so the outcomes do too (0: no expiry of their own).
+func (p *Processor) scopeOutcomeTTL() time.Duration {
+	if p.cfg.DedupePRReEvalTTL > 0 {
+		return labelStateTTL
+	}
+	return 0
+}
 
 // reconcileLabels applies the outcome-driven PR labels when PR_LABEL_ENABLED is
 // set. It runs independently of comment delivery — whether the comment was
@@ -1239,7 +1253,7 @@ func (p *Processor) reconcileLabels(ctx context.Context, owner, repo, scope, hea
 	if !p.cfg.PRLabelEnabled {
 		return nil
 	}
-	p.dedupe.PutScopeOutcome(owner, repo, prNumber, headSHA, scope, string(outcome), labelStateTTL)
+	p.dedupe.PutScopeOutcome(owner, repo, prNumber, headSHA, scope, string(outcome), p.scopeOutcomeTTL())
 	// Add this Kustomization to the PR's head-independent roster, so a later head
 	// (a new push) knows this scope is expected before declaring success.
 	p.dedupe.AddPRScope(owner, repo, prNumber, scope, labelStateTTL)
@@ -1270,6 +1284,10 @@ func (p *Processor) reassertPRLabel(ctx context.Context, owner, repo string, pr 
 	if len(p.dedupe.ScopeOutcomes(owner, repo, pr.Number, pr.HeadSHA)) == 0 {
 		return
 	}
+	// Keep the outcomes alive while the head's events keep being skipped: a
+	// green head frozen for longer than labelStateTTL would otherwise lose them
+	// and, after a push and a force-push back, have nothing to re-assert from.
+	p.dedupe.TouchScopeOutcomes(owner, repo, pr.Number, pr.HeadSHA, p.scopeOutcomeTTL())
 	if err := p.applyPRLabel(ctx, owner, repo, pr.Number, pr.HeadSHA, bridgegithub.OutcomeNone); err != nil {
 		p.logger.Debug("PR label re-assert on a skipped head failed; a later event retries",
 			"owner", owner, "repo", repo, "pr", pr.Number, "head_sha", pr.HeadSHA, "error", err.Error())
