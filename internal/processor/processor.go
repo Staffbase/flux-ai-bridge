@@ -1052,19 +1052,20 @@ func (p *Processor) deliver(ctx context.Context, d prDelivery, prs []bridgegithu
 	// applies to the marks of PRs whose labels failed (not kept).
 	var labelCooldown time.Duration
 	for _, pr := range prs {
-		superseded, err := p.visitSuperseded(owner, repo, pr)
+		obsolete, err := p.visitObsolete(owner, repo, pr)
 		if err != nil {
 			// Not knowing whether this analysis is still current, change
 			// nothing; the marks not yet kept are released, so a later event
 			// retries.
 			return labelCooldown, err
 		}
-		if superseded {
-			// The PR left this head and came back while this analysis ran: it
-			// describes the cluster before the return, so it must neither
-			// replace nor remove the comment of the current visit, nor label.
-			// The mark is kept: this visit is over, nothing retries it.
-			p.logger.Info("skipping PR delivery: the PR returned to this head since this analysis started",
+		if obsolete {
+			// The PR moved to another head, or left this head and came back,
+			// while this analysis ran: it describes a cluster state the PR has
+			// left, so it must neither replace nor remove the comment of the
+			// current visit, nor label, nor change the roster. The mark is
+			// kept: this visit is over, nothing retries it.
+			p.logger.Info("skipping PR delivery: the PR moved to another head or visit since this analysis started",
 				"owner", owner, "repo", repo, "pr", pr.Number, "head_sha", pr.HeadSHA, "kustomization", scope)
 			keepMark[pr.Number] = true
 			continue
@@ -1098,7 +1099,13 @@ func (p *Processor) deliver(ctx context.Context, d prDelivery, prs []bridgegithu
 				"kustomization", scope,
 				"resources", d.resources)
 		}
-		if err := p.reconcileLabels(ctx, owner, repo, scope, pr, d.outcome); err != nil {
+		if err := p.reconcileLabels(ctx, owner, repo, scope, pr, d.outcome); errors.Is(err, errVisitObsolete) {
+			// The PR moved on during delivery: the label and roster belong to
+			// the visit it moved to. Nothing to retry, but nothing was settled
+			// either, so the scope isn't retired and no outcome is recorded.
+			keepMark[pr.Number] = true
+			continue
+		} else if err != nil {
 			// The comment landed but the label didn't. Keeping the mark (and
 			// recording the outcome) would leave the label wrong until a new
 			// commit; instead the mark rolls back, so the next event retries —
@@ -1107,10 +1114,26 @@ func (p *Processor) deliver(ctx context.Context, d prDelivery, prs []bridgegithu
 			labelCooldown = max(labelCooldown, bridgegithub.RateLimitCooldown(err))
 			continue
 		}
-		keepMark[pr.Number] = true
 		if d.retireScope && p.cfg.PRLabelEnabled {
+			// Checked again right before the removal: the PR may have moved
+			// during the label write, and a visit that still carries this
+			// Kustomization must keep waiting for its report. Unreadable, the
+			// mark is released, so a later event retries the retirement.
+			obsolete, err := p.visitObsolete(owner, repo, pr)
+			if err != nil {
+				p.logger.Warn("Kustomization retirement deferred: PR head visit unreadable",
+					"owner", owner, "repo", repo, "pr", pr.Number, "kustomization", scope, "error", err.Error())
+				continue
+			}
+			if obsolete {
+				p.logger.Info("Kustomization not retired from the PR roster: the PR moved to another head or visit during delivery",
+					"owner", owner, "repo", repo, "pr", pr.Number, "head_sha", pr.HeadSHA, "kustomization", scope)
+				keepMark[pr.Number] = true
+				continue
+			}
 			p.dedupe.RemovePRScope(owner, repo, pr.Number, scope)
 		}
+		keepMark[pr.Number] = true
 		// Record this head's outcome so a later re-eval can skip re-polling it
 		// when it was healthy (DEDUPE_REEVAL_FAILED_ONLY) and detect that the
 		// head was analysed before (DEDUPE_PR_REEVAL_MAX counts re-evals only
@@ -1278,19 +1301,32 @@ func (p *Processor) scopeOutcomeTTL() time.Duration {
 // event for one Kustomization can't flip the PR green while another is still
 // red. scope is "<ns>/<name>"; the map belongs to the PR's current head visit
 // (pr.AdmissionKey), so a return to a head starts from an empty map.
+//
+// A visit the PR has left returns errVisitObsolete: the label and the roster
+// belong to the visit the PR moved to, whose own events write them. Its outcome
+// is still recorded (under its own visit, read by nothing current), but the
+// roster is left alone: a scope it added would hold the current visit's
+// flux-success for a Kustomization that visit may never report. deliver keeps
+// the admission mark (nothing to retry) but treats the delivery as obsolete,
+// not as done.
 func (p *Processor) reconcileLabels(ctx context.Context, owner, repo, scope string, pr bridgegithub.PRInfo, outcome bridgegithub.Outcome) error {
 	if !p.cfg.PRLabelEnabled {
 		return nil
 	}
 	p.dedupe.PutScopeOutcome(owner, repo, pr.Number, pr.AdmissionKey(), scope, string(outcome), p.scopeOutcomeTTL())
+	if obsolete, err := p.visitObsolete(owner, repo, pr); err != nil {
+		return err
+	} else if obsolete {
+		p.logger.Info("skipping PR label and roster update: the PR moved to another head or visit since this analysis started",
+			"owner", owner, "repo", repo, "pr", pr.Number, "head_sha", pr.HeadSHA, "epoch", pr.Epoch, "kustomization", scope)
+		return errVisitObsolete
+	}
 	// Add this Kustomization to the PR's head-independent roster, so a later head
 	// (a new push) knows this scope is expected before declaring success.
 	p.dedupe.AddPRScope(owner, repo, pr.Number, scope, p.scopeOutcomeTTL())
 	err := p.applyPRLabel(ctx, owner, repo, pr, outcome)
-	if errors.Is(err, bridgegithub.ErrPRHeadMoved) || errors.Is(err, errVisitSuperseded) {
-		// This head's outcome is recorded; the label belongs to the head (or
-		// visit) the PR moved to, whose own events write it. Nothing to retry.
-		return nil
+	if errors.Is(err, bridgegithub.ErrPRHeadMoved) {
+		return fmt.Errorf("%w: %w", errVisitObsolete, err)
 	}
 	return err
 }
@@ -1446,26 +1482,34 @@ func nextHeadEpoch(prevHead, prevEpoch, head string) string {
 	return hex.EncodeToString(sum[:8])
 }
 
-// errVisitSuperseded is applyPRLabel's answer for a visit the PR has replaced
-// (see visitSuperseded): no label was written, so a de-scope keeps its retry
-// marker for the current visit's next event.
-var errVisitSuperseded = errors.New("PR returned to this head since the analysis started")
+// errVisitObsolete is the answer of applyPRLabel and reconcileLabels for a
+// visit that is no longer the PR's current one (see visitObsolete), and of
+// reconcileLabels for a head SetPRLabels found moved: nothing was labelled,
+// and the PR's roster was left alone.
+var errVisitObsolete = errors.New("the PR moved to another head, or returned to this one, since the analysis started")
 
-// visitSuperseded reports whether pr's head visit was replaced by a later
-// visit to the same head (the PR left the head and came back). An analysis of
-// the earlier visit that is still in flight must not write the label: it would
-// describe the cluster before the return. A different recorded head is left to
-// SetPRLabels' live-head check.
+// visitObsolete reports whether pr's head visit is no longer the PR's current
+// one: the recorded visit is of another head (the PR moved on), or of the same
+// head in a later epoch (the PR left the head and came back). An analysis of
+// that visit still in flight describes a cluster state the PR has left, so it
+// must not change the comment, the label or the roster, which the current
+// visit's events own. A recorded visit always names a head GitHub confirmed as
+// live (see resolveHeadEpoch), so another head there means the PR moved; no
+// recorded visit means nothing is known to have replaced this one, and a PR
+// without a head has no visit (resolveHeadEpochs passes it through).
 //
-// An unreadable record returns the error: the caller can't tell a superseded
+// An unreadable record returns the error: the caller can't tell an obsolete
 // visit from the current one, so it changes nothing and leaves the PR to a
 // later event.
-func (p *Processor) visitSuperseded(owner, repo string, pr bridgegithub.PRInfo) (bool, error) {
+func (p *Processor) visitObsolete(owner, repo string, pr bridgegithub.PRInfo) (bool, error) {
+	if pr.HeadSHA == "" {
+		return false, nil
+	}
 	head, epoch, known, err := p.dedupe.PRHeadEpoch(owner, repo, pr.Number)
 	if err != nil {
 		return false, fmt.Errorf("dedupe unavailable: PR head visit unreadable: %w", err)
 	}
-	return known && strings.EqualFold(head, pr.HeadSHA) && epoch != pr.Epoch, nil
+	return known && (!strings.EqualFold(head, pr.HeadSHA) || epoch != pr.Epoch), nil
 }
 
 // reassertPRLabel rewrites the PR's label from the outcomes already recorded
@@ -1532,20 +1576,19 @@ func (p *Processor) reassertPRLabel(ctx context.Context, owner, repo string, pr 
 // unavailable) so single-Kustomization labelling still works without persistence;
 // an empty roster is trivially "covered", so that path also labels eagerly.
 //
-// A visit the PR has since replaced by a return to the same head writes
-// nothing and returns errVisitSuperseded; the current visit's events label
-// the head.
+// A visit that is no longer the PR's current one writes nothing and returns
+// errVisitObsolete; the current visit's events label the PR.
 func (p *Processor) applyPRLabel(ctx context.Context, owner, repo string, pr bridgegithub.PRInfo, fallback bridgegithub.Outcome) error {
 	prNumber, headSHA := pr.Number, pr.HeadSHA
 	mu := &p.labelLocks[labelLockIndex(owner, repo, prNumber)]
 	mu.Lock()
 	defer mu.Unlock()
-	if superseded, err := p.visitSuperseded(owner, repo, pr); err != nil {
+	if obsolete, err := p.visitObsolete(owner, repo, pr); err != nil {
 		return err
-	} else if superseded {
-		p.logger.Info("skipping PR label write: the PR returned to this head since this analysis started",
+	} else if obsolete {
+		p.logger.Info("skipping PR label write: the PR moved to another head or visit since this analysis started",
 			"owner", owner, "repo", repo, "pr", prNumber, "head_sha", headSHA, "epoch", pr.Epoch)
-		return errVisitSuperseded
+		return errVisitObsolete
 	}
 	agg, skip, rosterErr := p.prLabelAggregate(owner, repo, pr, fallback, true)
 	if skip {
@@ -1626,9 +1669,9 @@ func (p *Processor) writePRLabels(ctx context.Context, owner, repo string, prNum
 	if err := p.commenter.SetPRLabels(ctx, owner, repo, prNumber, headSHA, agg); err != nil {
 		// The PR moved to another head since its (cached) lookup: this
 		// aggregate describes a commit the PR no longer carries, so nothing was
-		// written. Returned, not swallowed: delivery treats it as done (see
-		// reconcileLabels), but a de-scope must keep its retry marker, since
-		// no label changed.
+		// written. Returned, not swallowed: delivery treats it as an obsolete
+		// visit (see reconcileLabels), and a de-scope lists its scope again
+		// (see descopeLabel), since the PR's current head decides both.
 		if errors.Is(err, bridgegithub.ErrPRHeadMoved) {
 			p.logger.Info("PR label not written: the PR head moved past the analysed commit",
 				"owner", owner, "repo", repo, "pr", prNumber, "head_sha", headSHA, "aggregate", string(agg), "detail", err.Error())
@@ -1895,6 +1938,15 @@ func (p *Processor) filterPRs(ctx context.Context, owner, repo, ns, name, revisi
 //
 // A PR that never touched this scope has no roster entry and no outcome, and
 // costs two reads.
+//
+// The roster is shared by all of the PR's heads, so only the PR's current
+// visit may de-scope: a delayed event of a head the PR has left (or of an
+// earlier visit to its head) would otherwise drop a Kustomization the current
+// visit still carries, and its other scopes could turn the PR flux-success
+// before that one reports. The visit is checked before the marker is written,
+// and again after the label write; when the PR moved on in between (the check
+// and the write aren't atomic), the roster entry the marker replaced is put
+// back.
 func (p *Processor) descopeLabel(ctx context.Context, owner, repo string, pr bridgegithub.PRInfo, scope string) {
 	listed, descoping, err := p.dedupe.ReadPRScopeState(owner, repo, pr.Number, scope)
 	if err != nil {
@@ -1906,6 +1958,15 @@ func (p *Processor) descopeLabel(ctx context.Context, owner, repo string, pr bri
 		if _, ok := p.dedupe.ScopeOutcomes(owner, repo, pr.Number, pr.AdmissionKey())[scope]; !ok {
 			return
 		}
+	}
+	if obsolete, err := p.visitObsolete(owner, repo, pr); err != nil {
+		p.logger.Warn("de-scope label update deferred: PR head visit unreadable",
+			"pr", pr.Number, "kustomization", scope, "error", err.Error())
+		return
+	} else if obsolete {
+		p.logger.Info("de-scope skipped: the PR moved to another head or visit since this event's analysis started",
+			"pr", pr.Number, "head_sha", pr.HeadSHA, "kustomization", scope)
+		return
 	}
 	if !descoping {
 		if err := p.dedupe.MarkPRScopeDescoping(owner, repo, pr.Number, scope, p.scopeOutcomeTTL()); err != nil {
@@ -1920,7 +1981,26 @@ func (p *Processor) descopeLabel(ctx context.Context, owner, repo string, pr bri
 		return // the marker stays for the next event's retry
 	}
 	if err := p.applyPRLabel(ctx, owner, repo, pr, bridgegithub.OutcomeNone); err != nil {
-		return // logged inside; the marker stays for the next event's retry
+		if listed && (errors.Is(err, errVisitObsolete) || errors.Is(err, bridgegithub.ErrPRHeadMoved)) {
+			// The PR moved on while this de-scope ran: list the scope again, so
+			// the current visit keeps waiting for it. If that visit doesn't
+			// carry it either, its own events de-scope it. (A scope that wasn't
+			// listed keeps the marker, which readers treat like no entry.)
+			p.dedupe.AddPRScope(owner, repo, pr.Number, scope, p.scopeOutcomeTTL())
+		}
+		return // logged inside; otherwise the marker stays for the next event's retry
+	}
+	// Checked again before the entry goes for good: the PR may have moved
+	// during the label write. Unreadable, the marker stays for the retry.
+	if obsolete, err := p.visitObsolete(owner, repo, pr); err != nil {
+		p.logger.Warn("de-scope not completed: PR head visit unreadable",
+			"pr", pr.Number, "kustomization", scope, "error", err.Error())
+		return
+	} else if obsolete {
+		if listed {
+			p.dedupe.AddPRScope(owner, repo, pr.Number, scope, p.scopeOutcomeTTL())
+		}
+		return
 	}
 	p.dedupe.RemovePRScope(owner, repo, pr.Number, scope)
 }

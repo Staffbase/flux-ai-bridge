@@ -994,6 +994,7 @@ func TestProcess_SelfRemoval_RetiresScopeFromLabelRoster(t *testing.T) {
 		t.Errorf("removed child still in the label roster: %v", cache.PRScopes("owner", "repo", 42))
 	}
 	// A new head fixes the sibling; the removed child never reports again.
+	_ = cache.SetPRHeadEpoch("owner", "repo", 42, "h2", "", 0) // the new head's visit
 	_ = proc.reconcileLabels(ctx, "owner", "repo", "flux-system/other", bridgegithub.PRInfo{Number: 42, HeadSHA: "h2"}, bridgegithub.OutcomeSuccess)
 	if label, _ := lastLabel(commenter.labelCalls, 42); label != bridgegithub.OutcomeSuccess {
 		t.Errorf("label on the new head = %q, want success (the removed child mustn't hold it)", label)
