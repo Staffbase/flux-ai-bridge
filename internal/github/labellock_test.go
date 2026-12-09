@@ -19,6 +19,7 @@ import (
 	"encoding/json"
 	"errors"
 	"net/http"
+	"strconv"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -186,6 +187,44 @@ func TestSetPRLabels_SkipsWhenTheHeadMoved(t *testing.T) {
 	}
 	if calls.Load() == 0 {
 		t.Error("no label writes for the live head")
+	}
+}
+
+// A rate-limited label write starts a cooldown that every replica honours:
+// until GitHub's reset, a reconcile that would write returns a cooldown error
+// without any GitHub call, and the error carries the remaining time so the
+// caller backs off as it would for the rate limit itself.
+func TestSetPRLabels_RateLimitCoolsDownEveryReplica(t *testing.T) {
+	_, replicaA, replicaB := labelReplicas(t)
+	ctx := context.Background()
+	reset := time.Now().Add(10 * time.Minute).Unix()
+
+	limited := http.NewServeMux()
+	limited.HandleFunc("/api/v3/repos/owner/repo/issues/42/labels", func(w http.ResponseWriter, _ *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		w.Header().Set("X-RateLimit-Limit", "5000")
+		w.Header().Set("X-RateLimit-Remaining", "0")
+		w.Header().Set("X-RateLimit-Reset", strconv.FormatInt(reset, 10))
+		w.WriteHeader(http.StatusForbidden)
+		_ = json.NewEncoder(w).Encode(map[string]any{"message": "API rate limit exceeded"})
+	})
+	a := newCommenterWithOptions(t, limited, bridgegithub.Options{Cache: replicaA})
+	if err := a.SetPRLabels(ctx, "owner", "repo", 42, "h1", bridgegithub.OutcomeFailure); bridgegithub.RateLimitCooldown(err) == 0 {
+		t.Fatalf("rate-limited label write: err = %v, want a rate-limit error", err)
+	}
+
+	var calls atomic.Int32
+	b := newCommenterWithOptions(t, labelCallMux(&calls, nil), bridgegithub.Options{Cache: replicaB})
+	err := b.SetPRLabels(ctx, "owner", "repo", 42, "h1", bridgegithub.OutcomeSuccess)
+	var cooling *bridgegithub.PRLabelCooldownError
+	if !errors.As(err, &cooling) {
+		t.Fatalf("label write during another replica's cooldown: err = %v, want PRLabelCooldownError", err)
+	}
+	if d := bridgegithub.RateLimitCooldown(err); d < 9*time.Minute {
+		t.Errorf("cooldown error backs off %s, want about the 10m left until GitHub's reset", d)
+	}
+	if n := calls.Load(); n != 0 {
+		t.Errorf("GitHub calls during the cooldown = %d, want 0", n)
 	}
 }
 

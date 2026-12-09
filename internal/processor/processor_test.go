@@ -1033,6 +1033,54 @@ func TestProcess_PRLabel_SkippedHeadReassertsItsLabel(t *testing.T) {
 	}
 }
 
+// The re-eval budget skip must re-apply the label too. h1 fails until its
+// re-eval budget is spent, the PR moves to a green h2, then back to h1. The
+// next h1 event is admitted but skipped as exhausted; with no sibling PR to
+// trigger an analysis, nothing else would replace h2's flux-success.
+func TestProcess_PRLabel_ExhaustedReEvalReassertsItsLabel(t *testing.T) {
+	mcpMock := &fakeMCPClient{
+		data:      []byte(kustomizationOneInventoryEntry),
+		resources: map[string][]byte{"v1|ConfigMap|any|default": []byte(healthyConfigMapYAML)},
+	}
+	commenterMock := &fakeCommenter{prNumber: 42, prState: "open", prHeadSHA: "h1"}
+	cfg := &config.Config{
+		GitHubRepo: "owner/repo", LLMProvider: "none", PRLabelEnabled: true, CommentOnSuccess: true,
+		ReadinessPollInterval: time.Millisecond, ReadinessPollTimeout: 10 * time.Millisecond,
+		DedupePRReEvalTTL: time.Millisecond, DedupePRReEvalMax: 1,
+	}
+	proc := New(cfg, mcpMock, readiness.NewChecker(mcpMock), nil, commenterMock, nil, dedupe.NewNoExpiry(16), slog.Default())
+	ctx := context.Background()
+	event := eventv1.Event{
+		InvolvedObject: corev1.ObjectReference{Kind: "Kustomization", Name: "apps", Namespace: "default"},
+		Severity:       eventv1.EventSeverityError, Message: "still broken",
+	}
+
+	// h1: initial failing analysis + one failing re-eval spend the budget.
+	for i := range 2 {
+		if err := proc.Process(ctx, event, "abc1234"); err != nil {
+			t.Fatalf("Process h1 #%d: %v", i+1, err)
+		}
+		time.Sleep(3 * time.Millisecond) // let the re-eval floor elapse
+	}
+	posts := len(commenterMock.posts)
+	// h2: green → flux-success on h2.
+	if err := proc.reconcileLabels(ctx, "owner", "repo", "default/apps", "h2", 42, bridgegithub.OutcomeSuccess); err != nil {
+		t.Fatalf("reconcileLabels apps@h2: %v", err)
+	}
+
+	// Back to h1: admitted past the floor, skipped as exhausted.
+	if err := proc.Process(ctx, event, "abc1234"); err != nil {
+		t.Fatalf("Process after the push back to h1: %v", err)
+	}
+	if len(commenterMock.posts) != posts {
+		t.Fatalf("an exhausted head must not be re-analysed; posts %d → %d", posts, len(commenterMock.posts))
+	}
+	last := commenterMock.labelCalls[len(commenterMock.labelCalls)-1]
+	if last.HeadSHA != "h1" || last.Outcome != bridgegithub.OutcomeFailure {
+		t.Fatalf("label after the push back = %+v, want flux-failed on h1 from its recorded outcome", last)
+	}
+}
+
 // A skipped head with no recorded outcome (its analysis hasn't delivered, or
 // the records expired) must not touch the labels: there is nothing to
 // aggregate, and an empty aggregate would clear them.

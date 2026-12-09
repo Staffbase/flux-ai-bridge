@@ -579,7 +579,10 @@ func RateLimitCooldown(err error) time.Duration {
 	var d time.Duration
 	var rateLimitErr *gh.RateLimitError
 	var abuseLimitErr *gh.AbuseRateLimitError
+	var labelCooldownErr *PRLabelCooldownError
 	switch {
+	case errors.As(err, &labelCooldownErr):
+		d = labelCooldownErr.Remaining
 	case errors.As(err, &abuseLimitErr):
 		if abuseLimitErr.RetryAfter != nil {
 			d = *abuseLimitErr.RetryAfter
@@ -1731,6 +1734,16 @@ var ErrPRLabelsLocked = errors.New("PR labels are being reconciled by another re
 // retry; the current head's own events label it.
 var ErrPRHeadMoved = errors.New("PR head moved past the analysed commit")
 
+// PRLabelCooldownError reports that SetPRLabels wrote nothing because an
+// earlier label reconcile for the PR hit a GitHub rate limit whose cooldown
+// hasn't ended. RateLimitCooldown reads Remaining from it, so a caller backs
+// off as it would for the rate limit itself.
+type PRLabelCooldownError struct{ Remaining time.Duration }
+
+func (e *PRLabelCooldownError) Error() string {
+	return fmt.Sprintf("PR labels cooling down after a GitHub rate limit (%s left)", e.Remaining.Round(time.Second))
+}
+
 // Outcome is the bridge's classification of a Kustomization analysis.
 // Mirrors the marker emoji vocabulary in processor.buildKstatusBody
 // (✅ / ❌ / ⚠️) but as an enum the GitHub layer can switch on without
@@ -1812,6 +1825,13 @@ const (
 // write is due (an unchanged outcome returns before it), and an empty head on
 // either side skips the check.
 //
+// A GitHub rate limit on any of these calls starts a per-PR label cooldown
+// (`pr-outcome:<owner>/<repo>/<pr>:cooldown`, for RateLimitCooldown of the
+// error) in the same cache, so it holds across replicas. Until it ends, a call
+// that would write returns a PRLabelCooldownError without any GitHub traffic.
+// Every caller is covered, the re-assert of a skipped head included, so an
+// event can't retry the labels before GitHub's Retry-After.
+//
 // Any other API error is returned to the caller. The caller (processor)
 // treats label failures as non-fatal — the comment has already been
 // posted at that point, so a label hiccup shouldn't tank the pipeline.
@@ -1819,7 +1839,7 @@ const (
 // Permissions: requires GitHub App `Issues: Read & Write` (PRs are
 // issues for the label API). This is the same permission the comment
 // surface already needs.
-func (c *Commenter) SetPRLabels(ctx context.Context, owner, repo string, prNumber int, headSHA string, outcome Outcome) error {
+func (c *Commenter) SetPRLabels(ctx context.Context, owner, repo string, prNumber int, headSHA string, outcome Outcome) (err error) {
 	mu := c.lockForPRLabels(owner, repo, prNumber)
 	mu.Lock()
 	defer mu.Unlock()
@@ -1831,6 +1851,19 @@ func (c *Commenter) SetPRLabels(ctx context.Context, owner, repo string, prNumbe
 		metrics.FetchCacheHits.WithLabelValues("pr_outcome").Inc()
 		return nil
 	}
+
+	cooldownKey := prLabelCooldownKey(owner, repo, prNumber)
+	if until, cooling := c.cache.Get(ctx, cooldownKey); cooling {
+		if t, perr := time.Parse(time.RFC3339Nano, string(until)); perr == nil && time.Now().Before(t) {
+			return &PRLabelCooldownError{Remaining: time.Until(t)}
+		}
+	}
+	cooldownCtx := ctx // ctx gets a deadline below; the cooldown write must outlive it
+	defer func() {
+		if d := RateLimitCooldown(err); d > 0 && !errors.As(err, new(*PRLabelCooldownError)) {
+			c.cache.Put(cooldownCtx, cooldownKey, []byte(time.Now().Add(d).Format(time.RFC3339Nano)), d)
+		}
+	}()
 
 	// The mutex above serializes this replica only. The label lock serializes
 	// the replicas sharing the Redis/Valkey cache (the in-memory backend grants
@@ -2055,6 +2088,12 @@ const prLabelLockTTL = 30 * time.Second
 // replicas, next to the PR's outcome record.
 func prLabelLockKey(owner, repo string, prNumber int) string {
 	return prOutcomeCacheKey(owner, repo, prNumber) + ":lock"
+}
+
+// prLabelCooldownKey holds the end of a PR's label cooldown after a GitHub
+// rate limit (see SetPRLabels).
+func prLabelCooldownKey(owner, repo string, prNumber int) string {
+	return prOutcomeCacheKey(owner, repo, prNumber) + ":cooldown"
 }
 
 // prOutcomeCacheKey is the cache key for "the outcome this bridge last

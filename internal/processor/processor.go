@@ -462,6 +462,9 @@ func (p *Processor) Process(ctx context.Context, event eventv1.Event, sha string
 				// re-eval detection keeps working.
 				p.dedupe.IncrPRReEval(event.InvolvedObject.Namespace, event.InvolvedObject.Name, pr.Number, pr.HeadSHA, p.reEvalRecordTTL())
 				p.dedupe.RecordPROutcome(event.InvolvedObject.Namespace, event.InvolvedObject.Name, pr.Number, pr.HeadSHA, lastOutcome, p.outcomeRecordTTL(lastOutcome))
+				// Without a sibling analysis nothing delivers to this PR, so
+				// re-apply its head's label like the other skip paths do.
+				p.reassertPRLabel(ctx, owner, repo, pr)
 				// The cap bounds ANALYSIS cost (readiness poll + LLM), not
 				// delivery: when ANOTHER PR on this Kustomization still has
 				// budget and triggers the analysis below, the body is built
@@ -1387,11 +1390,12 @@ func (p *Processor) writePRLabels(ctx context.Context, owner, repo string, prNum
 				"owner", owner, "repo", repo, "pr", prNumber, "head_sha", headSHA, "aggregate", string(agg), "detail", err.Error())
 			return nil
 		}
-		// Another replica is reconciling this PR's labels: expected with
-		// several replicas, and the returned error makes a later event retry.
-		if errors.Is(err, bridgegithub.ErrPRLabelsLocked) {
-			p.logger.Debug("PR label update deferred: another replica holds the label lock",
-				"owner", owner, "repo", repo, "pr", prNumber, "aggregate", string(agg))
+		// Another replica is reconciling this PR's labels, or an earlier write
+		// hit a rate limit whose cooldown runs: expected, and the returned error
+		// makes a later event retry (after the cooldown, see RateLimitCooldown).
+		if errors.Is(err, bridgegithub.ErrPRLabelsLocked) || errors.As(err, new(*bridgegithub.PRLabelCooldownError)) {
+			p.logger.Debug("PR label update deferred",
+				"owner", owner, "repo", repo, "pr", prNumber, "aggregate", string(agg), "reason", err.Error())
 			return err
 		}
 		p.logger.Warn("PR label update failed",
