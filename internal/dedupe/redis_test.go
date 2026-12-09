@@ -15,6 +15,7 @@
 package dedupe_test
 
 import (
+	"slices"
 	"strconv"
 	"testing"
 	"time"
@@ -676,25 +677,32 @@ func TestPRHeadEpoch_ExpiryIsNeverShortened(t *testing.T) {
 	}
 }
 
-// Each head's latest visit stays readable after the PR moved on, so a return
-// to the head can find what that visit reported.
-func TestHeadLastEpoch_KeepsEachHeadsLatestVisit(t *testing.T) {
-	r, _ := newRedis(t)
+// A head's expected Kustomizations are kept per head, across visits, until
+// the head drops them; an unreadable set reports the backend error.
+func TestHeadScopes_KeptPerHeadUntilDropped(t *testing.T) {
+	r, mr := newRedis(t)
 	for name, c := range map[string]*dedupe.Cache{"memory": dedupe.NewNoExpiry(16), "redis": r} {
 		t.Run(name, func(t *testing.T) {
-			_ = c.SetPRHeadEpoch("o", "r", 42, "H1", "", 0)
-			_ = c.SetPRHeadEpoch("o", "r", 42, "h2", "e2", 0)
-			_ = c.SetPRHeadEpoch("o", "r", 42, "h1", "e3", 0)
-			_ = c.SetPRHeadEpoch("o", "r", 42, "h4", "e4", 0)
-			for head, want := range map[string]string{"h1": "e3", "h2": "e2", "h4": "e4"} {
-				if got, ok, err := c.HeadLastEpoch("o", "r", 42, head); err != nil || !ok || got != want {
-					t.Errorf("HeadLastEpoch(%s) = (%q, %v, %v), want %q", head, got, ok, err, want)
-				}
+			c.AddHeadScope("o", "r", 42, "H1", "ns/api", 0)
+			c.AddHeadScope("o", "r", 42, "h1", "ns/web", 0)
+			c.AddHeadScope("o", "r", 42, "h2", "ns/api", 0)
+			c.PutScopeOutcome("o", "r", 42, "h1", "ns/other", "success", 0) // a visit's outcomes
+			if err := c.RemoveHeadScope("o", "r", 42, "h2", "ns/api"); err != nil {
+				t.Fatalf("RemoveHeadScope: %v", err)
 			}
-			if _, ok, err := c.HeadLastEpoch("o", "r", 42, "h9"); ok || err != nil {
-				t.Errorf("HeadLastEpoch of a head never visited = (%v, %v), want none", ok, err)
+			got, err := c.ReadHeadScopes("o", "r", 42, "h1")
+			slices.Sort(got)
+			if err != nil || !slices.Equal(got, []string{"ns/api", "ns/web"}) {
+				t.Errorf("ReadHeadScopes(h1) = %v, %v; want [ns/api ns/web]", got, err)
+			}
+			if got, err := c.ReadHeadScopes("o", "r", 42, "h2"); err != nil || len(got) != 0 {
+				t.Errorf("ReadHeadScopes(h2) = %v, %v; want none", got, err)
 			}
 		})
+	}
+	mr.SetError("LOADING")
+	if _, err := r.ReadHeadScopes("o", "r", 42, "h1"); err == nil {
+		t.Error("ReadHeadScopes on an outage returned no error")
 	}
 }
 

@@ -271,11 +271,11 @@ func (r *redisStore) hset(key, field, value string, ttl time.Duration) error {
 	return err
 }
 
-// hsetKeepingExpiry writes fields to a label-state map and extends its expiry
+// hsetKeepingExpiry writes a field of a label-state map and extends its expiry
 // to ttl, never shortening it: a key whose expiry is further out (set under
 // longer settings) keeps it, and one without an expiry stays without. A new
 // key gets ttl (none when the backstop turns ttl into "never expire").
-func (r *redisStore) hsetKeepingExpiry(key string, fields map[string]string, ttl time.Duration) error {
+func (r *redisStore) hsetKeepingExpiry(key, field, value string, ttl time.Duration) error {
 	ctx, cancel := r.ctx()
 	defer cancel()
 	rk := r.labelKeyOf(key)
@@ -284,9 +284,7 @@ func (r *redisStore) hsetKeepingExpiry(key string, fields map[string]string, ttl
 		return err
 	}
 	pipe := r.client.Pipeline()
-	for f, v := range fields {
-		pipe.HSet(ctx, rk, f, v)
-	}
+	pipe.HSet(ctx, rk, field, value)
 	r.extendExpiry(ctx, pipe, rk, left, ttl)
 	_, err = pipe.Exec(ctx)
 	return err

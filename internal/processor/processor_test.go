@@ -1492,18 +1492,26 @@ func TestFilterPRs_ObsoleteVisitKeepsTheComment(t *testing.T) {
 
 // The roster is shared by the PR's heads. h1 touches api and web, h2
 // de-scopes web, and the PR returns to h1: the return redeploys web too, so
-// its flux-success must wait for web's report, not only for api's. A
-// Kustomization that reported its own removal on h1's earlier visit was
-// deleted then and stays off. A de-scope still pending on h2 (its label write
-// failed, so its marker stays) doesn't keep web off either.
+// its flux-success must wait for web's report, not only for api's. That holds
+// when h2's de-scope is still pending (its label write failed, so its marker
+// stays), and on a second return after a visit to h1 that ended before web
+// reported. A Kustomization h1 retired (it reported its own removal there)
+// was deleted then and stays off.
 func TestResolveHeadEpochs_ReturnRelistsTheHeadsScopes(t *testing.T) {
-	cases := []struct{ selfRemoved, pending bool }{{false, false}, {false, true}, {true, false}}
+	cases := []struct {
+		name                         string
+		retired, pending, twoReturns bool
+	}{
+		{name: "de-scoped"},
+		{name: "de-scope pending", pending: true},
+		{name: "second return after an incomplete visit", twoReturns: true},
+		{name: "retired on h1", retired: true},
+	}
 	for _, tc := range cases {
-		selfRemoved := tc.selfRemoved
-		t.Run(fmt.Sprintf("web self-removed=%v/de-scope pending=%v", tc.selfRemoved, tc.pending), func(t *testing.T) {
+		t.Run(tc.name, func(t *testing.T) {
 			cache := dedupe.NewNoExpiry(64)
 			commenterMock := &fakeCommenter{prNumber: 42, prState: "open"}
-			cfg := &config.Config{GitHubRepo: "owner/repo", LLMProvider: "none", PRLabelEnabled: true}
+			cfg := &config.Config{GitHubRepo: "owner/repo", LLMProvider: "none", PRLabelEnabled: true, CommentOnSuccess: true}
 			proc := New(cfg, &fakeMCPClient{}, nil, nil, commenterMock, nil, cache, slog.Default())
 			ctx := context.Background()
 			visit := func(head string) bridgegithub.PRInfo {
@@ -1521,46 +1529,92 @@ func TestResolveHeadEpochs_ReturnRelistsTheHeadsScopes(t *testing.T) {
 					t.Fatalf("reconcileLabels %s@%s: %v", scope, pr.AdmissionKey(), err)
 				}
 			}
+			leaveForH2 := func() {
+				t.Helper()
+				h2 := visit("h2")
+				reconcile("default/api", h2) // so h2's de-scope writes a label
+				if tc.pending {
+					commenterMock.labelErr = errors.New("label write failed")
+				}
+				proc.descopeLabel(ctx, "owner", "repo", h2, "default/web")
+				commenterMock.labelErr = nil
+				if roster := cache.PRScopes("owner", "repo", 42); slices.Contains(roster, "default/web") {
+					t.Fatalf("setup: h2's de-scope left web on the roster: %v", roster)
+				}
+				if _, descoping, _ := cache.ReadPRScopeState("owner", "repo", 42, "default/web"); descoping != tc.pending {
+					t.Fatalf("setup: web's de-scope marker = %v, want %v", descoping, tc.pending)
+				}
+			}
 
 			h1 := visit("h1")
 			reconcile("default/api", h1)
-			reconcile("default/web", h1)
-			if selfRemoved {
-				cache.RecordPROutcome("default", "web", 42, h1.AdmissionKey(), outcomeRecordSelfRemoval, 0)
+			if tc.retired {
+				d := prDelivery{owner: "owner", repo: "repo", ns: "default", name: "web", body: "being removed",
+					outcome: bridgegithub.OutcomeSuccess, record: outcomeRecordSelfRemoval, retireScope: true}
+				if _, err := proc.deliver(ctx, d, []bridgegithub.PRInfo{h1}, map[int]bool{}); err != nil {
+					t.Fatalf("deliver web's removal: %v", err)
+				}
+			} else {
+				reconcile("default/web", h1)
 			}
-			h2 := visit("h2")
-			reconcile("default/api", h2) // so h2's de-scope writes a label
-			if tc.pending {
-				commenterMock.labelErr = errors.New("label write failed")
-			}
-			proc.descopeLabel(ctx, "owner", "repo", h2, "default/web")
-			commenterMock.labelErr = nil
-			if roster := cache.PRScopes("owner", "repo", 42); slices.Contains(roster, "default/web") {
-				t.Fatalf("setup: h2's de-scope left web on the roster: %v", roster)
-			}
-			if _, descoping, _ := cache.ReadPRScopeState("owner", "repo", 42, "default/web"); descoping != tc.pending {
-				t.Fatalf("setup: web's de-scope marker = %v, want %v", descoping, tc.pending)
-			}
-
+			leaveForH2()
 			back := visit("h1")
+			if tc.twoReturns {
+				reconcile("default/api", back) // the visit ends before web reports
+				leaveForH2()
+				back = visit("h1")
+			}
 			if back.Epoch == h1.Epoch {
 				t.Fatalf("setup: the return kept the visit %q", h1.Epoch)
 			}
-			if got := slices.Contains(cache.PRScopes("owner", "repo", 42), "default/web"); got == selfRemoved {
-				t.Fatalf("web on the roster after the return = %v, want %v", got, !selfRemoved)
+			if got := slices.Contains(cache.PRScopes("owner", "repo", 42), "default/web"); got == tc.retired {
+				t.Fatalf("web on the roster after the return = %v, want %v", got, !tc.retired)
 			}
 			if got := cache.ScopeOutcomes("owner", "repo", 42, back.AdmissionKey()); len(got) != 0 {
 				t.Errorf("the return's visit starts with outcomes %v, want none", got)
 			}
 			reconcile("default/api", back)
 			want := bridgegithub.OutcomeWarning
-			if selfRemoved {
+			if tc.retired {
 				want = bridgegithub.OutcomeSuccess
 			}
 			if label, _ := lastLabel(commenterMock.labelCalls, 42); label != want {
 				t.Errorf("label after api reported on the return = %q, want %q", label, want)
 			}
 		})
+	}
+}
+
+// A return's roster is put together before its visit is recorded: once
+// recorded, other events adopt the visit and label it, and nothing would list
+// the head's Kustomizations afterwards. So a set that can't be read fails the
+// event and leaves the visit unrecorded, and the next event retries it all.
+func TestResolveHeadEpochs_UnreadableHeadScopesKeepTheVisitUnrecorded(t *testing.T) {
+	cache, mr := newRedisDedupe(t)
+	commenterMock := &fakeCommenter{prNumber: 42, prState: "open"}
+	cfg := &config.Config{GitHubRepo: "owner/repo", LLMProvider: "none", PRLabelEnabled: true}
+	proc := New(cfg, &fakeMCPClient{}, nil, nil, commenterMock, nil, cache, slog.Default())
+	ctx := context.Background()
+	_ = cache.SetPRHeadEpoch("owner", "repo", 42, "h2", "e2", 0)
+	cache.AddHeadScope("owner", "repo", 42, "h1", "default/web", 0)
+
+	commenterMock.prHeadSHA = "h1"
+	commenterMock.onLiveHead = func() { mr.SetError("LOADING") } // after the visit read
+	if _, err := proc.resolveHeadEpochs(ctx, "owner", "repo", []bridgegithub.PRInfo{{Number: 42, State: "open", HeadSHA: "h1"}}); err == nil {
+		t.Fatal("resolveHeadEpochs with an unreadable head set = nil error, want the outage")
+	}
+	mr.SetError("")
+	if head, epoch, _, _ := cache.PRHeadEpoch("owner", "repo", 42); head != "h2" || epoch != "e2" {
+		t.Fatalf("recorded visit = (%q, %q), want h2's kept", head, epoch)
+	}
+
+	commenterMock.onLiveHead = nil
+	got, err := proc.resolveHeadEpochs(ctx, "owner", "repo", []bridgegithub.PRInfo{{Number: 42, State: "open", HeadSHA: "h1"}})
+	if err != nil || len(got) != 1 {
+		t.Fatalf("retry = %+v, %v", got, err)
+	}
+	if !slices.Contains(cache.PRScopes("owner", "repo", 42), "default/web") {
+		t.Errorf("the retry didn't list h1's web: roster %v", cache.PRScopes("owner", "repo", 42))
 	}
 }
 
