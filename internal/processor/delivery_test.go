@@ -445,6 +445,8 @@ func TestProcess_DeScope_FailedOutcomeRemovalKeepsMarker(t *testing.T) {
 			outcomes := "p:label:owner/repo:pr42:" + head
 			cache.AddPRScope(owner, repo, pr, "default/apps", time.Hour)
 			cache.AddPRScope(owner, repo, pr, "default/other", time.Hour)
+			// The visit is recorded: its start would read the broken outcomes.
+			_ = cache.SetPRHeadEpoch(owner, repo, pr, head, "", 0)
 			// A per-head outcome key of the wrong type makes HDEL fail (WRONGTYPE).
 			if err := mr.Set(outcomes, "not-a-hash"); err != nil {
 				t.Fatalf("seed outcome key: %v", err)
@@ -869,4 +871,64 @@ func TestHeadScopes_LegacyHeadsAreBackfilled(t *testing.T) {
 			t.Errorf("second return dropped web: roster %v", cache.PRScopes("owner", "repo", 42))
 		}
 	})
+}
+
+// The fill of a head's set fails on an unreadable outcomes map like on an
+// unreadable set: a return to a head without a set then records no visit
+// and lists nothing, and the next event retries, instead of recording a
+// visit whose roster misses the head's Kustomizations.
+func TestResolveHeadEpochs_UnreadableLegacyOutcomesKeepTheVisitUnrecorded(t *testing.T) {
+	cache, mr := newRedisDedupe(t)
+	commenterMock := &fakeCommenter{prNumber: 42, prState: "open", prHeadSHA: "h1"}
+	cfg := &config.Config{GitHubRepo: "owner/repo", LLMProvider: "none", PRLabelEnabled: true}
+	proc := New(cfg, &fakeMCPClient{}, nil, nil, commenterMock, nil, cache, slog.Default())
+	_ = cache.SetPRHeadEpoch("owner", "repo", 42, "h2", "e2", 0)
+	k := "p:label:owner/repo:pr42:h1"
+	if err := mr.Set(k, "broken"); err != nil {
+		t.Fatalf("set %s: %v", k, err)
+	}
+	_, err := proc.resolveHeadEpochs(context.Background(), "owner", "repo", []bridgegithub.PRInfo{{Number: 42, State: "open", HeadSHA: "h1"}})
+	if !errors.Is(err, errHeadScopesUnreadable) {
+		t.Errorf("resolveHeadEpochs = %v, want errHeadScopesUnreadable", err)
+	}
+	if head, _, _, _ := cache.PRHeadEpoch("owner", "repo", 42); head != "h2" {
+		t.Errorf("visit = %s, want h2 still recorded", head)
+	}
+}
+
+// Skipped events renew a head's set along with its outcomes and the roster,
+// also when nothing is missing from it, so a long incomplete visit doesn't
+// let the set expire and be rebuilt from the outcomes of that visit alone.
+func TestReassertPRLabel_RenewsTheHeadSet(t *testing.T) {
+	cache, mr := newRedisDedupe(t)
+	commenterMock := &fakeCommenter{prNumber: 42, prState: "open", prHeadSHA: "h1"}
+	cfg := &config.Config{GitHubRepo: "owner/repo", LLMProvider: "none", PRLabelEnabled: true, DedupePRReEvalTTL: time.Hour}
+	proc := New(cfg, &fakeMCPClient{}, nil, nil, commenterMock, nil, cache, slog.Default())
+	cache.PutScopeOutcome("owner", "repo", 42, "h1", "default/api", "success", time.Minute)
+	_ = cache.AddHeadScope("owner", "repo", 42, "h1", "default/api", time.Minute)
+	_ = cache.AddHeadScope("owner", "repo", 42, "h1", "default/web", time.Minute)
+	proc.reassertPRLabel(context.Background(), "owner", "repo", bridgegithub.PRInfo{Number: 42, State: "open", HeadSHA: "h1"})
+	if got, want := mr.TTL("p:label:owner/repo:pr42:expect:h1"), proc.scopeOutcomeTTL(); got != want {
+		t.Errorf("head set TTL after a skipped event = %v, want %v", got, want)
+	}
+}
+
+// A delayed skipped event of a visit the PR left doesn't backfill the head's
+// set: the PR returned to the head since, and the current visit de-scoped a
+// Kustomization from it, which the old visit's outcomes would add back.
+func TestReassertPRLabel_ObsoleteVisitDoesNotBackfill(t *testing.T) {
+	cache, _ := newRedisDedupe(t)
+	commenterMock := &fakeCommenter{prNumber: 42, prState: "open", prHeadSHA: "h1"}
+	cfg := &config.Config{GitHubRepo: "owner/repo", LLMProvider: "none", PRLabelEnabled: true}
+	proc := New(cfg, &fakeMCPClient{}, nil, nil, commenterMock, nil, cache, slog.Default())
+	for _, scope := range []string{"default/api", "default/web"} {
+		cache.PutScopeOutcome("owner", "repo", 42, "h1", scope, "success", 0) // the first visit
+	}
+	_ = cache.AddHeadScope("owner", "repo", 42, "h1", "default/api", 0) // web was de-scoped since
+	_ = cache.SetPRHeadEpoch("owner", "repo", 42, "h1", "e2", 0)        // the return
+	proc.reassertPRLabel(context.Background(), "owner", "repo", bridgegithub.PRInfo{Number: 42, State: "open", HeadSHA: "h1"})
+	got, err := cache.ReadHeadScopes("owner", "repo", 42, "h1")
+	if err != nil || !maps.Equal(got, map[string]bool{"default/api": false}) {
+		t.Errorf("head set after an obsolete skipped event = %v, %v; want only api", got, err)
+	}
 }

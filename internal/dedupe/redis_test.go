@@ -753,6 +753,41 @@ func TestLabelState_ExpiryIsNeverShortened(t *testing.T) {
 	}
 }
 
+// Replicas renewing label state with different settings at once (a rolling
+// change of DEDUPE_PR_REEVAL_TTL) can't shorten its expiry from a stale PTTL
+// read: the server compares against the current expiry. A new map gets the
+// expiry, and so does one on a server without EXPIRE NX/GT, where a plain
+// EXPIRE decided from the read is all there is.
+func TestLabelState_StaleReadDoesNotShortenTheExpiry(t *testing.T) {
+	long, short := 30*24*time.Hour, 7*24*time.Hour
+	c, mr := newRedis(t)
+	key := "flux-ai-bridge:dedupe:label:o/r:pr42:h1"
+	c.PutScopeOutcome("o", "r", 42, "h1", "ns/api", "success", long)
+	// This replica read one hour left before another renewed it to 30 days.
+	if err := c.WriteLabelStateAfterRead("o/r:pr42:h1", "ns/web", "success", time.Hour, short); err != nil {
+		t.Fatalf("write: %v", err)
+	}
+	if got := mr.TTL(key); got != long {
+		t.Errorf("TTL after a write from a stale read = %v, want %v kept", got, long)
+	}
+	if err := c.WriteLabelStateAfterRead("o/r:pr42:h2", "ns/web", "success", -2, short); err != nil {
+		t.Fatalf("write: %v", err)
+	}
+	if got := mr.TTL("flux-ai-bridge:dedupe:label:o/r:pr42:h2"); got != short {
+		t.Errorf("TTL of a new map = %v, want %v", got, short)
+	}
+
+	c.DisableExpireGT()
+	c.PutScopeOutcome("o", "r", 42, "h1", "ns/db", "success", short)
+	if got := mr.TTL(key); got != long {
+		t.Errorf("TTL after a shorter write without EXPIRE GT = %v, want %v kept", got, long)
+	}
+	c.PutScopeOutcome("o", "r", 42, "h3", "ns/db", "success", short)
+	if got := mr.TTL("flux-ai-bridge:dedupe:label:o/r:pr42:h3"); got != short {
+		t.Errorf("TTL of a new map without EXPIRE GT = %v, want %v", got, short)
+	}
+}
+
 // A PR without a recorded visit may be one whose visit was lost. In memory,
 // once the visits LRU evicted a visit, a first visit gets an epoch naming the
 // eviction count, so it can't reuse the records of a visit recorded before.

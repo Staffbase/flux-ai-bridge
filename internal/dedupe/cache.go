@@ -690,6 +690,29 @@ func (c *Cache) ReadHeadScopes(owner, repo string, pr int, head string) (map[str
 	return out, nil
 }
 
+// TouchHeadScopes renews the expiry of a head's set without changing it, so
+// it lives as long as the head's outcomes and the PR roster that skipped
+// events renew: an expired set would be rebuilt from the outcomes of the
+// head's current visit only. Best-effort; in memory it marks the set as
+// recently used.
+func (c *Cache) TouchHeadScopes(owner, repo string, pr int, head string, ttl time.Duration) {
+	if c == nil || c.s == nil {
+		return
+	}
+	key := labelStateKey(owner, repo, pr, headScopesHead(head))
+	if r, ok := c.s.(*redisStore); ok {
+		r.expireLabelState(key, ttl)
+		return
+	}
+	c.touchLabelState(key)
+}
+
+// ReadScopeOutcomes is ScopeOutcomes with the backend read error, for a
+// caller that must not mistake an unreadable map for an empty one.
+func (c *Cache) ReadScopeOutcomes(owner, repo string, pr int, headSHA string) (map[string]string, error) {
+	return c.readLabelState(labelStateKey(owner, repo, pr, headSHA))
+}
+
 // ListPRScope is AddPRScope with the backend error, for a caller that must not
 // go on when the scope didn't land on the roster.
 func (c *Cache) ListPRScope(owner, repo string, pr int, scope string, ttl time.Duration) error {

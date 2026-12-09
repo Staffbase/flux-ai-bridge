@@ -14,6 +14,8 @@
 
 package dedupe
 
+import "time"
+
 // HasPR peeks whether a per-PR-head admission mark is present without
 // touching it. Test-only: production code admits with MarkPRIfNew.
 func (c *Cache) HasPR(ns, name string, pr int, headSHA string) bool {
@@ -23,3 +25,20 @@ func (c *Cache) HasPR(ns, name string, pr int, headSHA string) bool {
 	_, hit := c.s.Get(Key{Namespace: ns, Name: name, PR: pr, SHA: headSHA})
 	return hit
 }
+
+// WriteLabelStateAfterRead writes field to the label-state map key as a write
+// whose PTTL read returned left does: the read may be stale, when another
+// replica renewed the map since.
+func (c *Cache) WriteLabelStateAfterRead(key, field, value string, left, ttl time.Duration) error {
+	r := c.s.(*redisStore)
+	ctx, cancel := r.ctx()
+	defer cancel()
+	rk := r.labelKeyOf(key)
+	pipe := r.client.Pipeline()
+	pipe.HSet(ctx, rk, field, value)
+	return r.execExtending(ctx, pipe, rk, left, ttl)
+}
+
+// DisableExpireGT makes the store act as on a server that rejected EXPIRE
+// NX/GT (Redis before 7.0).
+func (c *Cache) DisableExpireGT() { c.s.(*redisStore).noExpireGT.Store(true) }

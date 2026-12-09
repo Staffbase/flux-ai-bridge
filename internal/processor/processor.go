@@ -1417,9 +1417,11 @@ func (p *Processor) resolveHeadEpochs(ctx context.Context, owner, repo string, p
 // removal goes in as retired, so it isn't waited for. A head without a set
 // gets the whole one in a single write, so it can't be left partial and
 // then trusted; entries of a set already there are left as they are, since
-// a report or retirement since is newer than the outcomes. The error is the
-// backend's: a read error wraps errHeadScopesUnreadable. onlyWithoutSet
-// leaves a set already there untouched.
+// a report or retirement since is newer than the outcomes. A complete set is
+// renewed, so it lives as long as the outcomes and roster skipped events
+// renew. The error is the backend's: a read error (of the set or the
+// outcomes) wraps errHeadScopesUnreadable. onlyWithoutSet leaves a set
+// already there untouched.
 func (p *Processor) fillHeadScopes(owner, repo string, pr bridgegithub.PRInfo, visitKey string, onlyWithoutSet bool) (map[string]bool, error) {
 	set, err := p.dedupe.ReadHeadScopes(owner, repo, pr.Number, pr.HeadSHA)
 	if err != nil {
@@ -1428,8 +1430,12 @@ func (p *Processor) fillHeadScopes(owner, repo string, pr bridgegithub.PRInfo, v
 	if onlyWithoutSet && len(set) > 0 {
 		return set, nil
 	}
+	outcomes, err := p.dedupe.ReadScopeOutcomes(owner, repo, pr.Number, visitKey)
+	if err != nil {
+		return nil, fmt.Errorf("%w: %w", errHeadScopesUnreadable, err)
+	}
 	missing := map[string]bool{}
-	for scope := range p.dedupe.ScopeOutcomes(owner, repo, pr.Number, visitKey) {
+	for scope := range outcomes {
 		if _, ok := set[scope]; ok {
 			continue
 		}
@@ -1438,6 +1444,9 @@ func (p *Processor) fillHeadScopes(owner, repo string, pr bridgegithub.PRInfo, v
 		missing[scope] = ok && rec == outcomeRecordSelfRemoval
 	}
 	if len(missing) == 0 {
+		if len(set) > 0 {
+			p.dedupe.TouchHeadScopes(owner, repo, pr.Number, pr.HeadSHA, p.scopeOutcomeTTL())
+		}
 		return set, nil
 	}
 	if err := p.dedupe.WriteHeadScopes(owner, repo, pr.Number, pr.HeadSHA, missing, len(set) > 0, p.scopeOutcomeTTL()); err != nil {
@@ -1684,6 +1693,12 @@ func (p *Processor) reassertPRLabel(ctx context.Context, owner, repo string, pr 
 	// The head's own set too, backfilled from the outcomes (a retired or
 	// de-scoped Kustomization isn't added back): it is missing for heads
 	// analysed before it existed, or when a delivery's write of it failed.
+	// Only while this event's visit is current: a delayed event of a visit
+	// the PR left (it returned since, and a de-scope dropped a Kustomization
+	// from the set) would add back what the current visit took off.
+	if obsolete, err := p.visitObsolete(owner, repo, pr); err != nil || obsolete {
+		return
+	}
 	p.backfillHeadScopes(owner, repo, pr)
 	if err := p.applyPRLabel(ctx, owner, repo, pr, bridgegithub.OutcomeNone); err != nil {
 		p.logger.Debug("PR label re-assert on a skipped head failed; a later event retries",
