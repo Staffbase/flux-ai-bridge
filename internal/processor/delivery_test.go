@@ -331,7 +331,7 @@ func TestReconcileLabels_UnreadableRosterHoldsSuccess(t *testing.T) {
 	commenterMock := &fakeCommenter{}
 	proc := New(&config.Config{PRLabelEnabled: true}, nil, nil, nil, commenterMock, nil, cache, slog.Default())
 
-	if err := proc.reconcileLabels(context.Background(), "o", "r", "ns/fast", "h1", 42, bridgegithub.OutcomeSuccess); err == nil {
+	if err := proc.reconcileLabels(context.Background(), "o", "r", "ns/fast", bridgegithub.PRInfo{Number: 42, HeadSHA: "h1"}, bridgegithub.OutcomeSuccess); err == nil {
 		t.Fatal("reconcileLabels must return the roster error so a later event retries the label")
 	}
 	calls := commenterMock.labelCalls
@@ -665,7 +665,7 @@ func TestProcess_SkippedHeadKeepsTheRosterAlive(t *testing.T) {
 	if err := proc.Process(ctx, event, "srcrev"); err != nil {
 		t.Fatalf("Process apps@h1: %v", err)
 	}
-	if err := proc.reconcileLabels(ctx, "owner", "repo", "default/web", "h1", 42, bridgegithub.OutcomeSuccess); err != nil {
+	if err := proc.reconcileLabels(ctx, "owner", "repo", "default/web", bridgegithub.PRInfo{Number: 42, HeadSHA: "h1"}, bridgegithub.OutcomeSuccess); err != nil {
 		t.Fatalf("reconcileLabels web@h1: %v", err)
 	}
 	// h2: only apps reports → success held, flux-warning.

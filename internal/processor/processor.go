@@ -18,6 +18,8 @@ import (
 	"bytes"
 	"cmp"
 	"context"
+	"crypto/sha256"
+	"encoding/hex"
 	"errors"
 	"fmt"
 	"hash/fnv"
@@ -27,7 +29,6 @@ import (
 	"regexp"
 	"slices"
 	"sort"
-	"strconv"
 	"strings"
 	"sync"
 	"time"
@@ -1078,7 +1079,7 @@ func (p *Processor) deliver(ctx context.Context, d prDelivery, prs []bridgegithu
 				"kustomization", scope,
 				"resources", d.resources)
 		}
-		if err := p.reconcileLabels(ctx, owner, repo, scope, pr.HeadSHA, pr.Number, d.outcome); err != nil {
+		if err := p.reconcileLabels(ctx, owner, repo, scope, pr, d.outcome); err != nil {
 			// The comment landed but the label didn't. Keeping the mark (and
 			// recording the outcome) would leave the label wrong until a new
 			// commit; instead the mark rolls back, so the next event retries —
@@ -1254,16 +1255,17 @@ func (p *Processor) scopeOutcomeTTL() time.Duration {
 // → flux-success." We record this Kustomization's outcome into the per-PR-head
 // map and label from the aggregate of all recorded scopes — so a later healthy
 // event for one Kustomization can't flip the PR green while another is still
-// red. scope is "<ns>/<name>"; headSHA scopes the map to the current PR head.
-func (p *Processor) reconcileLabels(ctx context.Context, owner, repo, scope, headSHA string, prNumber int, outcome bridgegithub.Outcome) error {
+// red. scope is "<ns>/<name>"; the map belongs to the PR's current head visit
+// (pr.AdmissionKey), so a return to a head starts from an empty map.
+func (p *Processor) reconcileLabels(ctx context.Context, owner, repo, scope string, pr bridgegithub.PRInfo, outcome bridgegithub.Outcome) error {
 	if !p.cfg.PRLabelEnabled {
 		return nil
 	}
-	p.dedupe.PutScopeOutcome(owner, repo, prNumber, headSHA, scope, string(outcome), p.scopeOutcomeTTL())
+	p.dedupe.PutScopeOutcome(owner, repo, pr.Number, pr.AdmissionKey(), scope, string(outcome), p.scopeOutcomeTTL())
 	// Add this Kustomization to the PR's head-independent roster, so a later head
 	// (a new push) knows this scope is expected before declaring success.
-	p.dedupe.AddPRScope(owner, repo, prNumber, scope, p.scopeOutcomeTTL())
-	err := p.applyPRLabel(ctx, owner, repo, prNumber, headSHA, outcome)
+	p.dedupe.AddPRScope(owner, repo, pr.Number, scope, p.scopeOutcomeTTL())
+	err := p.applyPRLabel(ctx, owner, repo, pr, outcome)
 	if errors.Is(err, bridgegithub.ErrPRHeadMoved) {
 		// This head's outcome is recorded; the label belongs to the head the
 		// PR moved to, whose own events write it. Nothing to retry here.
@@ -1279,10 +1281,16 @@ func (p *Processor) reconcileLabels(ctx context.Context, owner, repo, scope, hea
 // force-push back). The code is the same, but the cluster isn't: the deploy
 // rolled back to that head, and the rollback can fail on its own. So each
 // visit gets its own epoch, and the dedupe records (admission mark, outcome
-// record, re-eval budget) are keyed by head plus epoch (PRInfo.AdmissionKey):
-// a returning head is analysed again for every Kustomization, and its earlier
-// scope outcomes are cleared, so the label is held at flux-warning until all
-// of them report again.
+// record, re-eval budget, scope outcomes) are keyed by head plus epoch
+// (PRInfo.AdmissionKey): a returning head is analysed again for every
+// Kustomization, and its label is aggregated only from this visit's outcomes,
+// so it is held at flux-warning until all of them report again. Nothing is
+// deleted, so there is no reset to fail or to race with a delivery.
+//
+// The epoch is derived from the visit it follows (nextHeadEpoch), so workers
+// and replicas that handle events of the same return concurrently agree on
+// it without a lock, and a lost epoch write is redone identically by the next
+// event.
 //
 // The PR lookup is cached and can name a head the PR has left, which would
 // read as a return. So a head that differs from the one recorded for the PR
@@ -1326,9 +1334,8 @@ func (p *Processor) resolveHeadEpochs(ctx context.Context, owner, repo string, p
 				metrics.PRsSkipped.WithLabelValues("stale_head").Inc()
 				continue
 			}
-			pr.Epoch = strconv.FormatInt(time.Now().UnixNano(), 36)
+			pr.Epoch = nextHeadEpoch(head, epoch, pr.HeadSHA)
 			p.dedupe.SetPRHeadEpoch(owner, repo, pr.Number, pr.HeadSHA, pr.Epoch, 0)
-			p.dedupe.ClearScopeOutcomes(owner, repo, pr.Number, pr.HeadSHA)
 			p.logger.Info("PR head changed; this visit to the head is analysed afresh",
 				"owner", owner, "repo", repo, "pr", pr.Number, "head_sha", pr.HeadSHA, "previous_head", head, "epoch", pr.Epoch)
 		}
@@ -1337,8 +1344,27 @@ func (p *Processor) resolveHeadEpochs(ctx context.Context, owner, repo string, p
 	return out
 }
 
+// nextHeadEpoch derives the epoch of a visit to head from the visit it
+// follows. Every worker that read the same previous visit derives the same
+// epoch, and each epoch hashes the chain of visits before it, so a later
+// return to the same head gets a new one.
+func nextHeadEpoch(prevHead, prevEpoch, head string) string {
+	sum := sha256.Sum256([]byte(strings.ToLower(prevHead) + "|" + prevEpoch + "|" + strings.ToLower(head)))
+	return hex.EncodeToString(sum[:8])
+}
+
+// visitSuperseded reports whether pr's head visit was replaced by a later
+// visit to the same head (the PR left the head and came back). An analysis of
+// the earlier visit that is still in flight must not write the label: it would
+// describe the cluster before the return. A different recorded head is left to
+// SetPRLabels' live-head check; an unreadable record doesn't block the write.
+func (p *Processor) visitSuperseded(owner, repo string, pr bridgegithub.PRInfo) bool {
+	head, epoch, known, err := p.dedupe.PRHeadEpoch(owner, repo, pr.Number)
+	return err == nil && known && strings.EqualFold(head, pr.HeadSHA) && epoch != pr.Epoch
+}
+
 // reassertPRLabel rewrites the PR's label from the outcomes already recorded
-// for pr.HeadSHA, on an event whose analysis is skipped because this head was
+// for pr's head visit, on an event whose analysis is skipped because this head was
 // analysed before. Without it, a PR whose head returns to an analysed commit
 // (a force-push back) keeps the label last written for the commit it left,
 // since the skipped head never reaches delivery again. A head with no recorded
@@ -1352,7 +1378,7 @@ func (p *Processor) reassertPRLabel(ctx context.Context, owner, repo string, pr 
 	if !p.cfg.PRLabelEnabled || pr.HeadSHA == "" {
 		return
 	}
-	if len(p.dedupe.ScopeOutcomes(owner, repo, pr.Number, pr.HeadSHA)) == 0 {
+	if len(p.dedupe.ScopeOutcomes(owner, repo, pr.Number, pr.AdmissionKey())) == 0 {
 		return
 	}
 	// Keep the outcomes alive while the head's events keep being skipped: a
@@ -1360,9 +1386,9 @@ func (p *Processor) reassertPRLabel(ctx context.Context, owner, repo string, pr 
 	// and, after a push and a force-push back, have nothing to re-assert from.
 	// The roster goes with them: expired, it reads as empty, and a head on
 	// which only some scopes reported would be re-asserted as flux-success.
-	p.dedupe.TouchScopeOutcomes(owner, repo, pr.Number, pr.HeadSHA, p.scopeOutcomeTTL())
+	p.dedupe.TouchScopeOutcomes(owner, repo, pr.Number, pr.AdmissionKey(), p.scopeOutcomeTTL())
 	p.dedupe.TouchPRScopes(owner, repo, pr.Number, p.scopeOutcomeTTL())
-	if err := p.applyPRLabel(ctx, owner, repo, pr.Number, pr.HeadSHA, bridgegithub.OutcomeNone); err != nil {
+	if err := p.applyPRLabel(ctx, owner, repo, pr, bridgegithub.OutcomeNone); err != nil {
 		p.logger.Debug("PR label re-assert on a skipped head failed; a later event retries",
 			"owner", owner, "repo", repo, "pr", pr.Number, "head_sha", pr.HeadSHA, "error", err.Error())
 	}
@@ -1400,18 +1426,27 @@ func (p *Processor) reassertPRLabel(ctx context.Context, owner, repo string, pr 
 // fallback is this event's own outcome, used when no scopes are recorded (cache
 // unavailable) so single-Kustomization labelling still works without persistence;
 // an empty roster is trivially "covered", so that path also labels eagerly.
-func (p *Processor) applyPRLabel(ctx context.Context, owner, repo string, prNumber int, headSHA string, fallback bridgegithub.Outcome) error {
+//
+// A visit the PR has since replaced by a return to the same head writes
+// nothing (visitSuperseded); the current visit's events label the head.
+func (p *Processor) applyPRLabel(ctx context.Context, owner, repo string, pr bridgegithub.PRInfo, fallback bridgegithub.Outcome) error {
+	prNumber, headSHA := pr.Number, pr.HeadSHA
 	mu := &p.labelLocks[labelLockIndex(owner, repo, prNumber)]
 	mu.Lock()
 	defer mu.Unlock()
-	agg, skip, rosterErr := p.prLabelAggregate(owner, repo, prNumber, headSHA, fallback, true)
+	if p.visitSuperseded(owner, repo, pr) {
+		p.logger.Info("skipping PR label write: the PR returned to this head since this analysis started",
+			"owner", owner, "repo", repo, "pr", prNumber, "head_sha", headSHA, "epoch", pr.Epoch)
+		return nil
+	}
+	agg, skip, rosterErr := p.prLabelAggregate(owner, repo, pr, fallback, true)
 	if skip {
 		return nil
 	}
 	if err := p.writePRLabels(ctx, owner, repo, prNumber, headSHA, agg); err != nil {
 		return err
 	}
-	if again, skip, againErr := p.prLabelAggregate(owner, repo, prNumber, headSHA, fallback, false); !skip {
+	if again, skip, againErr := p.prLabelAggregate(owner, repo, pr, fallback, false); !skip {
 		if again != agg {
 			p.logger.Info("PR label aggregate changed during the label write (another replica recorded an outcome); rewriting",
 				"owner", owner, "repo", repo, "pr", prNumber, "head_sha", headSHA, "written", string(agg), "aggregate", string(again))
@@ -1431,8 +1466,9 @@ func (p *Processor) applyPRLabel(ctx context.Context, owner, repo string, prNumb
 // returns the label to write (see applyPRLabel). skip reports a clear that
 // must not happen yet; rosterErr is set when success was held because the
 // roster couldn't be read. logHold logs why success was held.
-func (p *Processor) prLabelAggregate(owner, repo string, prNumber int, headSHA string, fallback bridgegithub.Outcome, logHold bool) (agg bridgegithub.Outcome, skip bool, rosterErr error) {
-	scopes := p.dedupe.ScopeOutcomes(owner, repo, prNumber, headSHA)
+func (p *Processor) prLabelAggregate(owner, repo string, pr bridgegithub.PRInfo, fallback bridgegithub.Outcome, logHold bool) (agg bridgegithub.Outcome, skip bool, rosterErr error) {
+	prNumber, headSHA := pr.Number, pr.HeadSHA
+	scopes := p.dedupe.ScopeOutcomes(owner, repo, prNumber, pr.AdmissionKey())
 	agg = aggregatePRLabelOutcome(scopes)
 	if len(scopes) == 0 {
 		agg = fallback
@@ -1759,7 +1795,7 @@ func (p *Processor) descopeLabel(ctx context.Context, owner, repo string, pr bri
 		return
 	}
 	if !listed && !descoping {
-		if _, ok := p.dedupe.ScopeOutcomes(owner, repo, pr.Number, pr.HeadSHA)[scope]; !ok {
+		if _, ok := p.dedupe.ScopeOutcomes(owner, repo, pr.Number, pr.AdmissionKey())[scope]; !ok {
 			return
 		}
 	}
@@ -1770,12 +1806,12 @@ func (p *Processor) descopeLabel(ctx context.Context, owner, repo string, pr bri
 			return
 		}
 	}
-	if _, err := p.dedupe.RemoveScopeOutcome(owner, repo, pr.Number, pr.HeadSHA, scope); err != nil {
+	if _, err := p.dedupe.RemoveScopeOutcome(owner, repo, pr.Number, pr.AdmissionKey(), scope); err != nil {
 		p.logger.Warn("de-scope label update deferred: could not remove the scope's outcome",
 			"pr", pr.Number, "kustomization", scope, "error", err.Error())
 		return // the marker stays for the next event's retry
 	}
-	if err := p.applyPRLabel(ctx, owner, repo, pr.Number, pr.HeadSHA, bridgegithub.OutcomeNone); err != nil {
+	if err := p.applyPRLabel(ctx, owner, repo, pr, bridgegithub.OutcomeNone); err != nil {
 		return // logged inside; the marker stays for the next event's retry
 	}
 	p.dedupe.RemovePRScope(owner, repo, pr.Number, scope)

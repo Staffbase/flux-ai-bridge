@@ -1005,11 +1005,11 @@ func TestProcess_PRLabel_SkippedHeadReassertsItsLabel(t *testing.T) {
 			if err := proc.Process(ctx, event, "abc1234"); err != nil {
 				t.Fatalf("Process h1: %v", err)
 			}
-			if err := proc.reconcileLabels(ctx, "owner", "repo", "default/web", "h1", 42, bridgegithub.OutcomeSuccess); err != nil {
+			if err := proc.reconcileLabels(ctx, "owner", "repo", "default/web", bridgegithub.PRInfo{Number: 42, HeadSHA: "h1"}, bridgegithub.OutcomeSuccess); err != nil {
 				t.Fatalf("reconcileLabels web@h1: %v", err)
 			}
 			// h2: the other scope warns → flux-warning on h2.
-			if err := proc.reconcileLabels(ctx, "owner", "repo", "default/web", "h2", 42, bridgegithub.OutcomeWarning); err != nil {
+			if err := proc.reconcileLabels(ctx, "owner", "repo", "default/web", bridgegithub.PRInfo{Number: 42, HeadSHA: "h2"}, bridgegithub.OutcomeWarning); err != nil {
 				t.Fatalf("reconcileLabels web@h2: %v", err)
 			}
 			if last := commenterMock.labelCalls[len(commenterMock.labelCalls)-1]; last.HeadSHA != "h2" || last.Outcome != bridgegithub.OutcomeWarning {
@@ -1064,7 +1064,7 @@ func TestProcess_PRLabel_ExhaustedReEvalReassertsItsLabel(t *testing.T) {
 	}
 	posts := len(commenterMock.posts)
 	// h2: green → flux-success on h2.
-	if err := proc.reconcileLabels(ctx, "owner", "repo", "default/apps", "h2", 42, bridgegithub.OutcomeSuccess); err != nil {
+	if err := proc.reconcileLabels(ctx, "owner", "repo", "default/apps", bridgegithub.PRInfo{Number: 42, HeadSHA: "h2"}, bridgegithub.OutcomeSuccess); err != nil {
 		t.Fatalf("reconcileLabels apps@h2: %v", err)
 	}
 
@@ -1083,7 +1083,7 @@ func TestProcess_PRLabel_ExhaustedReEvalReassertsItsLabel(t *testing.T) {
 
 // A force-push back to an analysed head is a new deploy (the cluster rolls
 // back to it), so that visit is analysed afresh, also when the head was
-// frozen healthy. Its earlier scope outcomes are cleared: the label is held at
+// frozen healthy. Its earlier scope outcomes don't count: the label is held at
 // flux-warning until every Kustomization reported for this visit, then green.
 func TestProcess_ForcePushBackReanalysesTheHead(t *testing.T) {
 	cases := []struct {
@@ -1113,7 +1113,8 @@ func TestProcess_ForcePushBackReanalysesTheHead(t *testing.T) {
 				ReadinessPollInterval: time.Millisecond, ReadinessPollTimeout: 10 * time.Millisecond,
 			}
 			tc.cfg(cfg)
-			proc := New(cfg, mcpMock, readiness.NewChecker(mcpMock), nil, commenterMock, nil, dedupe.NewNoExpiry(16), slog.Default())
+			cache := dedupe.NewNoExpiry(16)
+			proc := New(cfg, mcpMock, readiness.NewChecker(mcpMock), nil, commenterMock, nil, cache, slog.Default())
 			ctx := context.Background()
 			event := eventv1.Event{
 				InvolvedObject: corev1.ObjectReference{Kind: "Kustomization", Name: "apps", Namespace: "default"},
@@ -1131,7 +1132,7 @@ func TestProcess_ForcePushBackReanalysesTheHead(t *testing.T) {
 
 			// h1: apps and web green.
 			process("h1")
-			if err := proc.reconcileLabels(ctx, "owner", "repo", "default/web", "h1", 42, bridgegithub.OutcomeSuccess); err != nil {
+			if err := proc.reconcileLabels(ctx, "owner", "repo", "default/web", bridgegithub.PRInfo{Number: 42, HeadSHA: "h1"}, bridgegithub.OutcomeSuccess); err != nil {
 				t.Fatalf("reconcileLabels web@h1: %v", err)
 			}
 			process("h2")
@@ -1146,7 +1147,11 @@ func TestProcess_ForcePushBackReanalysesTheHead(t *testing.T) {
 			if l := last(); l.HeadSHA != "h1" || l.Outcome != bridgegithub.OutcomeWarning {
 				t.Fatalf("label after the re-analysis = %+v, want flux-warning on h1 until web reports again", l)
 			}
-			if err := proc.reconcileLabels(ctx, "owner", "repo", "default/web", "h1", 42, bridgegithub.OutcomeSuccess); err != nil {
+			_, epoch, _, _ := cache.PRHeadEpoch("owner", "repo", 42)
+			if epoch == "" {
+				t.Fatal("the return to h1 must start a new visit epoch")
+			}
+			if err := proc.reconcileLabels(ctx, "owner", "repo", "default/web", bridgegithub.PRInfo{Number: 42, HeadSHA: "h1", Epoch: epoch}, bridgegithub.OutcomeSuccess); err != nil {
 				t.Fatalf("reconcileLabels web@h1 again: %v", err)
 			}
 			if l := last(); l.HeadSHA != "h1" || l.Outcome != bridgegithub.OutcomeSuccess {
@@ -1159,6 +1164,67 @@ func TestProcess_ForcePushBackReanalysesTheHead(t *testing.T) {
 				t.Errorf("the same visit must not be re-analysed; posts = %d, want %d", len(commenterMock.posts), posts+1)
 			}
 		})
+	}
+}
+
+// Two workers that handle events of the same force-push back, both having
+// read the visit before it, start the same visit: the second must neither
+// start a different epoch nor drop the scope outcome the first one delivered.
+func TestResolveHeadEpochs_ConcurrentReturnAgreesOnTheVisit(t *testing.T) {
+	cache := dedupe.NewNoExpiry(16)
+	commenterMock := &fakeCommenter{prNumber: 42, prState: "open", prHeadSHA: "h1"}
+	cfg := &config.Config{GitHubRepo: "owner/repo", LLMProvider: "none", PRLabelEnabled: true}
+	proc := New(cfg, &fakeMCPClient{}, nil, nil, commenterMock, nil, cache, slog.Default())
+	ctx := context.Background()
+	looked := []bridgegithub.PRInfo{{Number: 42, State: "open", HeadSHA: "h1"}}
+
+	cache.SetPRHeadEpoch("owner", "repo", 42, "h2", "", 0)
+	first := proc.resolveHeadEpochs(ctx, "owner", "repo", looked)
+	if len(first) != 1 || first[0].Epoch == "" {
+		t.Fatalf("the return to h1 = %+v, want one PR with a new epoch", first)
+	}
+	if err := proc.reconcileLabels(ctx, "owner", "repo", "default/apps", first[0], bridgegithub.OutcomeSuccess); err != nil {
+		t.Fatalf("reconcileLabels: %v", err)
+	}
+
+	cache.SetPRHeadEpoch("owner", "repo", 42, "h2", "", 0) // the second worker read the same visit
+	second := proc.resolveHeadEpochs(ctx, "owner", "repo", looked)
+	if len(second) != 1 || second[0].Epoch != first[0].Epoch {
+		t.Fatalf("second worker's visit = %+v, want the first worker's epoch %q", second, first[0].Epoch)
+	}
+	if got := cache.ScopeOutcomes("owner", "repo", 42, second[0].AdmissionKey()); got["default/apps"] != string(bridgegithub.OutcomeSuccess) {
+		t.Errorf("visit outcomes after the second worker = %v, want the delivered apps outcome kept", got)
+	}
+}
+
+// An analysis of a visit the PR has since left and come back from (h1 → h2
+// → h1) must not write the label or count for the new visit: it describes the
+// cluster before the return.
+func TestReconcileLabels_SupersededVisitWritesNothing(t *testing.T) {
+	cache := dedupe.NewNoExpiry(16)
+	commenterMock := &fakeCommenter{prNumber: 42, prState: "open", prHeadSHA: "h1"}
+	cfg := &config.Config{GitHubRepo: "owner/repo", LLMProvider: "none", PRLabelEnabled: true}
+	proc := New(cfg, &fakeMCPClient{}, nil, nil, commenterMock, nil, cache, slog.Default())
+	ctx := context.Background()
+
+	cache.SetPRHeadEpoch("owner", "repo", 42, "h1", "e2", 0) // the return's visit
+	oldVisit := bridgegithub.PRInfo{Number: 42, State: "open", HeadSHA: "h1"}
+	if err := proc.reconcileLabels(ctx, "owner", "repo", "default/apps", oldVisit, bridgegithub.OutcomeSuccess); err != nil {
+		t.Fatalf("reconcileLabels: %v", err)
+	}
+	if len(commenterMock.labelCalls) != 0 {
+		t.Errorf("a superseded visit wrote labels: %+v", commenterMock.labelCalls)
+	}
+	newVisit := bridgegithub.PRInfo{Number: 42, State: "open", HeadSHA: "h1", Epoch: "e2"}
+	if got := cache.ScopeOutcomes("owner", "repo", 42, newVisit.AdmissionKey()); len(got) != 0 {
+		t.Errorf("the return's visit holds %v, want no outcome from the earlier visit", got)
+	}
+
+	if err := proc.reconcileLabels(ctx, "owner", "repo", "default/apps", newVisit, bridgegithub.OutcomeFailure); err != nil {
+		t.Fatalf("reconcileLabels for the current visit: %v", err)
+	}
+	if n := len(commenterMock.labelCalls); n != 1 || commenterMock.labelCalls[0].Outcome != bridgegithub.OutcomeFailure {
+		t.Errorf("current visit label calls = %+v, want one flux-failed", commenterMock.labelCalls)
 	}
 }
 
@@ -1232,7 +1298,7 @@ func TestProcess_PRLabel_SkippedHeadWithoutOutcomesWritesNothing(t *testing.T) {
 func TestReconcileLabels_HeadMovedIsNotAFailure(t *testing.T) {
 	commenterMock := &fakeCommenter{labelErr: fmt.Errorf("%w: labels computed for h2, PR head is h1", bridgegithub.ErrPRHeadMoved)}
 	proc := New(&config.Config{PRLabelEnabled: true}, nil, nil, nil, commenterMock, nil, dedupe.NewNoExpiry(16), slog.Default())
-	if err := proc.reconcileLabels(context.Background(), "owner", "repo", "default/apps", "h2", 42, bridgegithub.OutcomeWarning); err != nil {
+	if err := proc.reconcileLabels(context.Background(), "owner", "repo", "default/apps", bridgegithub.PRInfo{Number: 42, HeadSHA: "h2"}, bridgegithub.OutcomeWarning); err != nil {
 		t.Fatalf("reconcileLabels for a moved head = %v, want nil (nothing to retry)", err)
 	}
 }
@@ -1246,7 +1312,7 @@ func TestDescopeLabel_HeadMovedKeepsTheRetryMarker(t *testing.T) {
 	proc := New(&config.Config{PRLabelEnabled: true}, nil, nil, nil, commenterMock, nil, dedupe.NewNoExpiry(16), slog.Default())
 	ctx := context.Background()
 	pr := bridgegithub.PRInfo{Number: 42, HeadSHA: "h1"}
-	if err := proc.reconcileLabels(ctx, "owner", "repo", "default/apps", "h1", 42, bridgegithub.OutcomeFailure); err != nil {
+	if err := proc.reconcileLabels(ctx, "owner", "repo", "default/apps", bridgegithub.PRInfo{Number: 42, HeadSHA: "h1"}, bridgegithub.OutcomeFailure); err != nil {
 		t.Fatalf("reconcileLabels: %v", err)
 	}
 
@@ -1568,17 +1634,17 @@ func TestReconcileLabels_AggregatesAcrossKustomizations(t *testing.T) {
 	}
 
 	// k1 fails on PR 42 (head h1) → flux-failed.
-	_ = proc.reconcileLabels(ctx, "o", "r", "ns/k1", "h1", 42, bridgegithub.OutcomeFailure)
+	_ = proc.reconcileLabels(ctx, "o", "r", "ns/k1", bridgegithub.PRInfo{Number: 42, HeadSHA: "h1"}, bridgegithub.OutcomeFailure)
 	if lastLabel() != bridgegithub.OutcomeFailure {
 		t.Fatalf("after k1 fails, label = %s, want failure", lastLabel())
 	}
 	// k2 succeeds on the same PR → must STAY flux-failed (k1 still red).
-	_ = proc.reconcileLabels(ctx, "o", "r", "ns/k2", "h1", 42, bridgegithub.OutcomeSuccess)
+	_ = proc.reconcileLabels(ctx, "o", "r", "ns/k2", bridgegithub.PRInfo{Number: 42, HeadSHA: "h1"}, bridgegithub.OutcomeSuccess)
 	if lastLabel() != bridgegithub.OutcomeFailure {
 		t.Fatalf("k2 success must not override k1 failure; label = %s, want failure", lastLabel())
 	}
 	// k1 recovers → every Kustomization green → flux-success.
-	_ = proc.reconcileLabels(ctx, "o", "r", "ns/k1", "h1", 42, bridgegithub.OutcomeSuccess)
+	_ = proc.reconcileLabels(ctx, "o", "r", "ns/k1", bridgegithub.PRInfo{Number: 42, HeadSHA: "h1"}, bridgegithub.OutcomeSuccess)
 	if lastLabel() != bridgegithub.OutcomeSuccess {
 		t.Fatalf("after k1 recovers, all-green label = %s, want success", lastLabel())
 	}
@@ -1596,20 +1662,20 @@ func TestReconcileLabels_HoldsSuccessUntilRosterComplete(t *testing.T) {
 	ctx := context.Background()
 
 	// Head h1: both Kustomizations report → roster learns {fast, slow}.
-	_ = proc.reconcileLabels(ctx, "o", "r", "ns/fast", "h1", 42, bridgegithub.OutcomeSuccess)
-	_ = proc.reconcileLabels(ctx, "o", "r", "ns/slow", "h1", 42, bridgegithub.OutcomeSuccess)
+	_ = proc.reconcileLabels(ctx, "o", "r", "ns/fast", bridgegithub.PRInfo{Number: 42, HeadSHA: "h1"}, bridgegithub.OutcomeSuccess)
+	_ = proc.reconcileLabels(ctx, "o", "r", "ns/slow", bridgegithub.PRInfo{Number: 42, HeadSHA: "h1"}, bridgegithub.OutcomeSuccess)
 	base := len(commenterMock.labelCalls)
 
 	// Head h2 (a new push): the fast scope reports success FIRST. The roster still
 	// expects `slow`, so success must be HELD — and h1's flux-success must not
 	// stay on h2, which nothing verified yet: the head reads flux-warning.
-	_ = proc.reconcileLabels(ctx, "o", "r", "ns/fast", "h2", 42, bridgegithub.OutcomeSuccess)
+	_ = proc.reconcileLabels(ctx, "o", "r", "ns/fast", bridgegithub.PRInfo{Number: 42, HeadSHA: "h2"}, bridgegithub.OutcomeSuccess)
 	if extra := commenterMock.labelCalls[base:]; len(extra) != 1 || extra[0].Outcome != bridgegithub.OutcomeWarning {
 		t.Fatalf("partial roster on the new head must write flux-warning, not keep or write flux-success; got %+v", extra)
 	}
 
 	// The slow scope then reports a failure → flux-failed written immediately.
-	_ = proc.reconcileLabels(ctx, "o", "r", "ns/slow", "h2", 42, bridgegithub.OutcomeFailure)
+	_ = proc.reconcileLabels(ctx, "o", "r", "ns/slow", bridgegithub.PRInfo{Number: 42, HeadSHA: "h2"}, bridgegithub.OutcomeFailure)
 	if got := commenterMock.labelCalls[len(commenterMock.labelCalls)-1].Outcome; got != bridgegithub.OutcomeFailure {
 		t.Fatalf("expected flux-failed written immediately on the new head; got %s", got)
 	}
@@ -1659,12 +1725,12 @@ func TestReconcileLabels_StaleSuccessCannotOverwriteNewerFailure(t *testing.T) {
 	wg.Add(2)
 	go func() { // scope a: success, computed and parked inside the label write
 		defer wg.Done()
-		_ = proc.reconcileLabels(ctx, "o", "r", "ns/a", "h1", 42, bridgegithub.OutcomeSuccess)
+		_ = proc.reconcileLabels(ctx, "o", "r", "ns/a", bridgegithub.PRInfo{Number: 42, HeadSHA: "h1"}, bridgegithub.OutcomeSuccess)
 	}()
 	<-commenterMock.entered
 	go func() { // scope b: failure, recorded while a's write is in flight
 		defer wg.Done()
-		_ = proc.reconcileLabels(ctx, "o", "r", "ns/b", "h1", 42, bridgegithub.OutcomeFailure)
+		_ = proc.reconcileLabels(ctx, "o", "r", "ns/b", bridgegithub.PRInfo{Number: 42, HeadSHA: "h1"}, bridgegithub.OutcomeFailure)
 	}()
 	// No sleep: wait until b either writes labels (no lock: fail) or is
 	// parked on the label lock inside applyPRLabel.
@@ -1703,9 +1769,11 @@ func TestReconcileLabels_StaleSuccessAcrossReplicasIsCorrected(t *testing.T) {
 	ctx := context.Background()
 
 	done := make(chan error, 1)
-	go func() { done <- replicaA.reconcileLabels(ctx, "o", "r", "ns/a", "h1", 42, bridgegithub.OutcomeSuccess) }()
+	go func() {
+		done <- replicaA.reconcileLabels(ctx, "o", "r", "ns/a", bridgegithub.PRInfo{Number: 42, HeadSHA: "h1"}, bridgegithub.OutcomeSuccess)
+	}()
 	<-commenterMock.entered
-	if err := replicaB.reconcileLabels(ctx, "o", "r", "ns/b", "h1", 42, bridgegithub.OutcomeFailure); err != nil {
+	if err := replicaB.reconcileLabels(ctx, "o", "r", "ns/b", bridgegithub.PRInfo{Number: 42, HeadSHA: "h1"}, bridgegithub.OutcomeFailure); err != nil {
 		t.Fatalf("replica B: %v", err)
 	}
 	close(commenterMock.release)
@@ -1752,11 +1820,11 @@ func TestReconcileLabels_WritesSuccessWhenRosterComplete(t *testing.T) {
 	proc := New(cfg, nil, nil, nil, commenterMock, nil, dedupe.NewNoExpiry(16), slog.Default())
 	ctx := context.Background()
 
-	_ = proc.reconcileLabels(ctx, "o", "r", "ns/fast", "h1", 42, bridgegithub.OutcomeSuccess)
-	_ = proc.reconcileLabels(ctx, "o", "r", "ns/slow", "h1", 42, bridgegithub.OutcomeSuccess)
+	_ = proc.reconcileLabels(ctx, "o", "r", "ns/fast", bridgegithub.PRInfo{Number: 42, HeadSHA: "h1"}, bridgegithub.OutcomeSuccess)
+	_ = proc.reconcileLabels(ctx, "o", "r", "ns/slow", bridgegithub.PRInfo{Number: 42, HeadSHA: "h1"}, bridgegithub.OutcomeSuccess)
 	// New head h2: fast first (held), then slow → now complete → success written.
-	_ = proc.reconcileLabels(ctx, "o", "r", "ns/fast", "h2", 42, bridgegithub.OutcomeSuccess)
-	_ = proc.reconcileLabels(ctx, "o", "r", "ns/slow", "h2", 42, bridgegithub.OutcomeSuccess)
+	_ = proc.reconcileLabels(ctx, "o", "r", "ns/fast", bridgegithub.PRInfo{Number: 42, HeadSHA: "h2"}, bridgegithub.OutcomeSuccess)
+	_ = proc.reconcileLabels(ctx, "o", "r", "ns/slow", bridgegithub.PRInfo{Number: 42, HeadSHA: "h2"}, bridgegithub.OutcomeSuccess)
 	if got := commenterMock.labelCalls[len(commenterMock.labelCalls)-1].Outcome; got != bridgegithub.OutcomeSuccess {
 		t.Fatalf("expected flux-success once all rostered scopes reported for h2; got %s", got)
 	}
@@ -1773,9 +1841,9 @@ func TestReconcileLabels_DeScopeReleasesHeldSuccess(t *testing.T) {
 	ctx := context.Background()
 
 	// Roster learns {fast, slow}; on head h2 only `fast` reports success → held.
-	_ = proc.reconcileLabels(ctx, "o", "r", "ns/fast", "h1", 42, bridgegithub.OutcomeSuccess)
-	_ = proc.reconcileLabels(ctx, "o", "r", "ns/slow", "h1", 42, bridgegithub.OutcomeSuccess)
-	_ = proc.reconcileLabels(ctx, "o", "r", "ns/fast", "h2", 42, bridgegithub.OutcomeSuccess)
+	_ = proc.reconcileLabels(ctx, "o", "r", "ns/fast", bridgegithub.PRInfo{Number: 42, HeadSHA: "h1"}, bridgegithub.OutcomeSuccess)
+	_ = proc.reconcileLabels(ctx, "o", "r", "ns/slow", bridgegithub.PRInfo{Number: 42, HeadSHA: "h1"}, bridgegithub.OutcomeSuccess)
+	_ = proc.reconcileLabels(ctx, "o", "r", "ns/fast", bridgegithub.PRInfo{Number: 42, HeadSHA: "h2"}, bridgegithub.OutcomeSuccess)
 	base := len(commenterMock.labelCalls)
 
 	// `slow` is de-scoped (PR no longer touches it): roster shrinks to {fast},
@@ -1784,7 +1852,7 @@ func TestReconcileLabels_DeScopeReleasesHeldSuccess(t *testing.T) {
 		t.Fatalf("RemoveScopeOutcome: %v", err)
 	}
 	dd.RemovePRScope("o", "r", 42, "ns/slow")
-	_ = proc.applyPRLabel(ctx, "o", "r", 42, "h2", bridgegithub.OutcomeNone)
+	_ = proc.applyPRLabel(ctx, "o", "r", bridgegithub.PRInfo{Number: 42, HeadSHA: "h2"}, bridgegithub.OutcomeNone)
 	if got := commenterMock.labelCalls[len(commenterMock.labelCalls)-1].Outcome; got != bridgegithub.OutcomeSuccess || len(commenterMock.labelCalls) == base {
 		t.Fatalf("expected held flux-success to release after de-scope; calls=%+v", commenterMock.labelCalls)
 	}
@@ -1946,7 +2014,7 @@ func TestProcess_DeScope_DoesNotClearLabelsWhileRosterPending(t *testing.T) {
 	// When the LAST scope de-scopes too, the clear must go through — the PR
 	// genuinely has nothing left to say.
 	dd.RemovePRScope(owner, repo, pr, "flux-system/flux-system")
-	_ = proc.applyPRLabel(context.Background(), owner, repo, pr, head, bridgegithub.OutcomeNone)
+	_ = proc.applyPRLabel(context.Background(), owner, repo, bridgegithub.PRInfo{Number: pr, HeadSHA: head}, bridgegithub.OutcomeNone)
 	if n := len(commenterMock.labelCalls); n != 1 || commenterMock.labelCalls[0].Outcome != bridgegithub.OutcomeNone {
 		t.Fatalf("expected exactly one OutcomeNone write once the roster is empty; got %+v", commenterMock.labelCalls)
 	}

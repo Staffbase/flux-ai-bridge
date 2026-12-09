@@ -615,24 +615,6 @@ func (c *Cache) SetPRHeadEpoch(owner, repo string, pr int, head, epoch string, t
 	}
 }
 
-// ClearScopeOutcomes drops every scope outcome recorded for a PR head, so a
-// new visit to the head is labelled only from its own analyses. Best-effort.
-func (c *Cache) ClearScopeOutcomes(owner, repo string, pr int, headSHA string) {
-	if c == nil || c.s == nil {
-		return
-	}
-	key := labelStateKey(owner, repo, pr, headSHA)
-	if r, ok := c.s.(*redisStore); ok {
-		r.delLabelState(key)
-		return
-	}
-	c.mu.Lock()
-	defer c.mu.Unlock()
-	if c.labels != nil {
-		c.labels.Remove(key)
-	}
-}
-
 // TouchPRScopes renews the expiry of a PR's roster without changing it, pending
 // de-scope markers included, so the roster lives as long as the head outcomes
 // a skipped head's label is re-asserted from: an expired roster reads as
