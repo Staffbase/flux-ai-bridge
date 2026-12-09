@@ -1585,6 +1585,37 @@ func TestResolveHeadEpochs_ReturnRelistsTheHeadsScopes(t *testing.T) {
 	}
 }
 
+// A return's roster changes only for a visit nobody replaced meanwhile:
+// while this worker confirms h1 as the live head, another records h3. This
+// worker starts over, finds h1 stale against h3, and must leave the shared
+// roster as it was; listing h1's web there would hold h3's flux-success for a
+// Kustomization h3 doesn't carry.
+func TestResolveHeadEpochs_ReplacedVisitRelistsNothing(t *testing.T) {
+	cache := dedupe.NewNoExpiry(16)
+	commenterMock := &fakeCommenter{prNumber: 42, prState: "open", prHeadSHA: "h1"}
+	cfg := &config.Config{GitHubRepo: "owner/repo", LLMProvider: "none", PRLabelEnabled: true}
+	proc := New(cfg, &fakeMCPClient{}, nil, nil, commenterMock, nil, cache, slog.Default())
+	_ = cache.SetPRHeadEpoch("owner", "repo", 42, "h2", "e2", 0)
+	cache.AddHeadScope("owner", "repo", 42, "h1", "default/web", 0)
+	reads := 0
+	commenterMock.onLiveHead = func() {
+		reads++
+		if reads == 1 {
+			_ = cache.SetPRHeadEpoch("owner", "repo", 42, "h3", "e3", 0) // another worker
+		} else {
+			commenterMock.liveHeadSHA = "h3"
+		}
+	}
+
+	got, err := proc.resolveHeadEpochs(context.Background(), "owner", "repo", []bridgegithub.PRInfo{{Number: 42, State: "open", HeadSHA: "h1"}})
+	if err != nil || len(got) != 0 {
+		t.Fatalf("resolveHeadEpochs = %+v, %v; want h1 skipped as stale", got, err)
+	}
+	if roster := cache.PRScopes("owner", "repo", 42); len(roster) != 0 {
+		t.Errorf("a replaced visit changed the roster: %v", roster)
+	}
+}
+
 // A return's roster is put together before its visit is recorded: once
 // recorded, other events adopt the visit and label it, and nothing would list
 // the head's Kustomizations afterwards. So a set that can't be read fails the

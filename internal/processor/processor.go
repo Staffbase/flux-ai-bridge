@@ -1373,10 +1373,12 @@ func (p *Processor) reconcileLabels(ctx context.Context, owner, repo, scope stri
 // recording the visit, drops the PR from this event for the same reason; a
 // later event retries.
 //
-// The record is read again right before it is written, and the resolution
-// starts over (confirming the live head again) if another worker changed it
+// The record is read again before the head's Kustomizations are put back on
+// the roster and again before the visit is written, and the resolution starts
+// over (confirming the live head again) if another worker changed it
 // meanwhile (the live-head read takes a GitHub round trip), so a delayed
-// worker doesn't overwrite a newer visit. Without a compare-and-set (no
+// worker neither overwrites a newer visit nor lists its head's Kustomizations
+// for it. Without a compare-and-set (no
 // scripts or transactions on the backend), the remaining window is the one
 // backend round trip between that read and the write, and needs two head
 // changes within it.
@@ -1488,6 +1490,21 @@ func (p *Processor) resolveHeadEpoch(ctx context.Context, owner, repo string, pr
 			}
 			next = nextHeadEpoch(head, epoch, pr.HeadSHA)
 		}
+		// Re-read: another worker may have recorded a visit while this one
+		// confirmed the head; start over from it (confirming the live head
+		// again) instead of overwriting it. An unreadable record can't be
+		// checked, so nothing is written over it. Checked before the roster
+		// changes below and again before the visit is written, so neither
+		// lands for a visit another worker has already replaced.
+		unchanged := func() (bool, error) {
+			h2, e2, k2, err := p.dedupe.PRHeadEpoch(owner, repo, pr.Number)
+			return err == nil && k2 == known && h2 == head && e2 == epoch, err
+		}
+		if ok, err := unchanged(); err != nil {
+			return pr, false, err
+		} else if !ok {
+			continue
+		}
 		// The roster is ready before the visit is published: once recorded,
 		// other workers adopt the visit and label it, and later events take the
 		// same-head path above, so nothing would list the head's Kustomizations
@@ -1501,15 +1518,9 @@ func (p *Processor) resolveHeadEpoch(ctx context.Context, owner, repo string, pr
 				"owner", owner, "repo", repo, "pr", pr.Number, "head_sha", pr.HeadSHA, "error", err.Error())
 			return pr, false, nil
 		}
-		// Re-read: another worker may have recorded a visit while this one
-		// confirmed the head; start over from it (confirming the live head
-		// again) instead of overwriting it. An unreadable record can't be
-		// checked, so nothing is written over it.
-		h2, e2, k2, err := p.dedupe.PRHeadEpoch(owner, repo, pr.Number)
-		if err != nil {
+		if ok, err := unchanged(); err != nil {
 			return pr, false, err
-		}
-		if k2 != known || h2 != head || e2 != epoch {
+		} else if !ok {
 			continue
 		}
 		if err := p.dedupe.SetPRHeadEpoch(owner, repo, pr.Number, pr.HeadSHA, next, p.visitTTL()); err != nil {
