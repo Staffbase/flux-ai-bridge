@@ -634,8 +634,15 @@ func TestProcess_SkippedHeadRenewsItsScopeOutcomes(t *testing.T) {
 	if err := proc.Process(context.Background(), event, "srcrev"); err != nil {
 		t.Fatalf("skipped Process: %v", err)
 	}
-	if got := labelStateKeyTTL(t, mr); got != labelStateTTL {
-		t.Fatalf("scope outcomes TTL after a skip = %s, want renewed to %s", got, labelStateTTL)
+	if got := labelStateKeyTTL(t, mr); got != proc.scopeOutcomeTTL() || got <= cfg.DedupePRReEvalTTL {
+		t.Fatalf("scope outcomes TTL after a skip = %s, want renewed to %s, past the admission mark's %s",
+			got, proc.scopeOutcomeTTL(), cfg.DedupePRReEvalTTL)
+	}
+	if got := mr.TTL("p:label:owner/repo:pr42:roster"); got != proc.scopeOutcomeTTL() {
+		t.Fatalf("roster TTL after a skip = %s, want renewed to %s with the outcomes", got, proc.scopeOutcomeTTL())
+	}
+	if success := proc.outcomeRecordTTL(string(bridgegithub.OutcomeSuccess)); proc.scopeOutcomeTTL() < success {
+		t.Fatalf("scope outcomes TTL %s, want at least the success outcome record's %s (frozen-healthy skip)", proc.scopeOutcomeTTL(), success)
 	}
 }
 

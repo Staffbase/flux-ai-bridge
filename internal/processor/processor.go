@@ -1246,13 +1246,15 @@ const labelStateTTL = 7 * 24 * time.Hour
 // scopeOutcomeTTL is how long a head's scope outcomes, and the PR roster that
 // decides whether they are complete, are kept. A skipped
 // head's label is re-asserted from them, so they must last as long as its
-// admission mark can keep it from being re-analysed. With re-eval on, the mark
-// lapses after the floor and a head whose records expired is analysed again,
-// so labelStateTTL is enough. With re-eval off, the mark lives until the
-// persistence backstop, so the outcomes do too (0: no expiry of their own).
+// admission mark or its outcome record can keep it from being re-analysed.
+// With re-eval on, the mark lives for the floor, and a success outcome record
+// (the frozen-healthy skip) for the floor plus at least labelStateTTL: the
+// outcomes live as long as that record. With re-eval off, the mark lives until
+// the persistence backstop, so the outcomes do too (0: no expiry of their
+// own).
 func (p *Processor) scopeOutcomeTTL() time.Duration {
-	if p.cfg.DedupePRReEvalTTL > 0 {
-		return labelStateTTL
+	if floor := p.cfg.DedupePRReEvalTTL; floor > 0 {
+		return floor + max(labelStateTTL, floor)
 	}
 	return 0
 }

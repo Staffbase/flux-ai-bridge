@@ -649,3 +649,25 @@ func TestPRHeadEpoch_SurvivesLabelStateChurn(t *testing.T) {
 		t.Fatalf("PRHeadEpoch after label-state churn = (%q, %q, %v, %v), want the visit kept", head, epoch, ok, err)
 	}
 }
+
+// In memory, the roster and a head's outcomes share the label-state LRU with
+// every other PR's. A skipped head touches them, so the LRU keeps them while
+// other PRs' label state comes and goes; evicted, the roster would read as
+// empty and let a partial head look complete.
+func TestTouchLabelState_KeepsInMemoryEntries(t *testing.T) {
+	c := dedupe.NewNoExpiry(4)
+	c.AddPRScope("o", "r", 42, "ns/a", 0)
+	c.AddPRScope("o", "r", 42, "ns/b", 0)
+	c.PutScopeOutcome("o", "r", 42, "h1", "ns/a", "failure", 0)
+	for pr := 1; pr <= 10; pr++ {
+		c.PutScopeOutcome("o", "r", pr, "h", "ns/k", "success", 0)
+		c.TouchPRScopes("o", "r", 42, 0)
+		c.TouchScopeOutcomes("o", "r", 42, "h1", 0)
+	}
+	if got := c.PRScopes("o", "r", 42); len(got) != 2 {
+		t.Errorf("roster after churn = %v, want both scopes kept", got)
+	}
+	if got := c.ScopeOutcomes("o", "r", 42, "h1"); got["ns/a"] != "failure" {
+		t.Errorf("outcomes after churn = %v, want them kept", got)
+	}
+}

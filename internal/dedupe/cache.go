@@ -464,14 +464,27 @@ func (c *Cache) PutScopeOutcome(owner, repo string, pr int, headSHA, scope, outc
 // TouchScopeOutcomes renews the expiry of a PR-head's scope→outcome map
 // without writing a value, so a head whose events keep being skipped keeps the
 // outcomes its label is re-asserted from, and a concurrent delivery's newer
-// outcome is never overwritten. A missing map stays missing. Best-effort; the
-// in-memory map has no expiry.
+// outcome is never overwritten. A missing map stays missing. Best-effort; in
+// memory it marks the map as recently used, so the LRU keeps it.
 func (c *Cache) TouchScopeOutcomes(owner, repo string, pr int, headSHA string, ttl time.Duration) {
 	if c == nil || c.s == nil {
 		return
 	}
+	key := labelStateKey(owner, repo, pr, headSHA)
 	if r, ok := c.s.(*redisStore); ok {
-		r.expireLabelState(labelStateKey(owner, repo, pr, headSHA), ttl)
+		r.expireLabelState(key, ttl)
+		return
+	}
+	c.touchLabelState(key)
+}
+
+// touchLabelState marks an in-memory label-state entry as recently used, so
+// the LRU evicts entries no event needs before it.
+func (c *Cache) touchLabelState(key string) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if c.labels != nil {
+		c.labels.Get(key)
 	}
 }
 
@@ -651,15 +664,18 @@ func (c *Cache) TouchPRHeadEpoch(owner, repo string, pr int, ttl time.Duration) 
 // TouchPRScopes renews the expiry of a PR's roster without changing it, pending
 // de-scope markers included, so the roster lives as long as the head outcomes
 // a skipped head's label is re-asserted from: an expired roster reads as
-// empty, which would let a partial head look complete. Best-effort; the
-// in-memory roster has no expiry.
+// empty, which would let a partial head look complete. Best-effort; in memory
+// it marks the roster as recently used, so the LRU keeps it.
 func (c *Cache) TouchPRScopes(owner, repo string, pr int, ttl time.Duration) {
 	if c == nil || c.s == nil {
 		return
 	}
+	key := rosterKey(owner, repo, pr)
 	if r, ok := c.s.(*redisStore); ok {
-		r.expireLabelState(rosterKey(owner, repo, pr), ttl)
+		r.expireLabelState(key, ttl)
+		return
 	}
+	c.touchLabelState(key)
 }
 
 // MarkPRScopeDescoping records that `scope` is being de-scoped from the PR: it
