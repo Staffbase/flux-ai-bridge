@@ -154,6 +154,41 @@ func TestSetPRLabels_UnchangedOutcomeIgnoresTheLock(t *testing.T) {
 	}
 }
 
+// The head the caller passes comes from a cached PR lookup. After a push or
+// force-push it can name a commit the PR has left; that outcome must not
+// overwrite the labels of the head the PR now carries. Nothing is written, no
+// record is kept, and the current head still labels normally.
+func TestSetPRLabels_SkipsWhenTheHeadMoved(t *testing.T) {
+	var calls atomic.Int32
+	mux := labelCallMux(&calls, nil)
+	mux.HandleFunc("/api/v3/repos/owner/repo/pulls/42", func(w http.ResponseWriter, _ *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		_ = json.NewEncoder(w).Encode(map[string]any{"number": 42, "state": "open", "head": map[string]any{"sha": "H1"}})
+	})
+	store := fetchcache.NewLRU(64)
+	c := newCommenterWithOptions(t, mux, bridgegithub.Options{Cache: store})
+	ctx := context.Background()
+
+	err := c.SetPRLabels(ctx, "owner", "repo", 42, "h2", bridgegithub.OutcomeWarning)
+	if !errors.Is(err, bridgegithub.ErrPRHeadMoved) {
+		t.Fatalf("SetPRLabels for a head the PR left: err = %v, want ErrPRHeadMoved", err)
+	}
+	if n := calls.Load(); n != 0 {
+		t.Errorf("label writes for a head the PR left = %d, want 0", n)
+	}
+	if _, hit := store.Get(ctx, "pr-outcome:owner/repo/42"); hit {
+		t.Error("outcome record written for a head the PR left")
+	}
+
+	// The live head (compared case-insensitively) labels as before.
+	if err := c.SetPRLabels(ctx, "owner", "repo", 42, "h1", bridgegithub.OutcomeSuccess); err != nil {
+		t.Fatalf("SetPRLabels for the live head: %v", err)
+	}
+	if calls.Load() == 0 {
+		t.Error("no label writes for the live head")
+	}
+}
+
 // lockErrCache fails every TryLock and serves the rest from memory.
 type lockErrCache struct{ fetchcache.Cache }
 

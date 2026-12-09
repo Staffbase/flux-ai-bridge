@@ -959,6 +959,103 @@ func TestProcess_PRLabel_FailureRetriedOnNextEvent(t *testing.T) {
 	}
 }
 
+// A force-push back to an already-analysed head must restore that head's
+// label. The PR is green on h1 (both of its Kustomizations healthy), a push to
+// h2 labels it flux-warning (one scope warns), then the branch is force-pushed
+// back to h1. Every later event for h1 is skipped as analysed (re-eval off) or
+// frozen healthy (failed-only re-eval), so without a re-assert from h1's
+// recorded outcomes the PR keeps h2's flux-warning.
+func TestProcess_PRLabel_SkippedHeadReassertsItsLabel(t *testing.T) {
+	cases := []struct {
+		name string
+		cfg  func(*config.Config)
+		wait time.Duration
+	}{
+		{name: "already analysed (re-eval off)", cfg: func(*config.Config) {}},
+		{
+			name: "frozen healthy (failed-only re-eval)",
+			cfg: func(c *config.Config) {
+				c.DedupePRReEvalTTL = time.Millisecond
+				c.DedupeReEvalFailedOnly = true
+			},
+			wait: 3 * time.Millisecond, // let the re-eval floor elapse
+		},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			mcpMock := &fakeMCPClient{
+				data:      []byte(kustomizationOneInventoryEntry),
+				resources: map[string][]byte{"v1|ConfigMap|any|default": []byte(healthyConfigMapYAML)},
+			}
+			commenterMock := &fakeCommenter{prNumber: 42, prState: "open", prHeadSHA: "h1"}
+			cfg := &config.Config{
+				GitHubRepo: "owner/repo", LLMProvider: "none", PRLabelEnabled: true, CommentOnSuccess: true,
+				ReadinessPollInterval: time.Millisecond, ReadinessPollTimeout: 10 * time.Millisecond,
+			}
+			tc.cfg(cfg)
+			proc := New(cfg, mcpMock, readiness.NewChecker(mcpMock), nil, commenterMock, nil, dedupe.NewNoExpiry(16), slog.Default())
+			ctx := context.Background()
+			event := eventv1.Event{
+				InvolvedObject: corev1.ObjectReference{Kind: "Kustomization", Name: "apps", Namespace: "default"},
+				Severity:       eventv1.EventSeverityInfo,
+				Reason:         "ReconciliationSucceeded",
+			}
+
+			// h1: both scopes healthy → flux-success.
+			if err := proc.Process(ctx, event, "abc1234"); err != nil {
+				t.Fatalf("Process h1: %v", err)
+			}
+			if err := proc.reconcileLabels(ctx, "owner", "repo", "default/web", "h1", 42, bridgegithub.OutcomeSuccess); err != nil {
+				t.Fatalf("reconcileLabels web@h1: %v", err)
+			}
+			// h2: the other scope warns → flux-warning on h2.
+			if err := proc.reconcileLabels(ctx, "owner", "repo", "default/web", "h2", 42, bridgegithub.OutcomeWarning); err != nil {
+				t.Fatalf("reconcileLabels web@h2: %v", err)
+			}
+			if last := commenterMock.labelCalls[len(commenterMock.labelCalls)-1]; last.HeadSHA != "h2" || last.Outcome != bridgegithub.OutcomeWarning {
+				t.Fatalf("setup: last label = %+v, want flux-warning on h2", last)
+			}
+
+			// Force-push back to h1: the next event skips the analysed head.
+			commenterMock.prHeadSHA = "h1"
+			time.Sleep(tc.wait)
+			if err := proc.Process(ctx, event, "abc1234"); err != nil {
+				t.Fatalf("Process after the force-push back: %v", err)
+			}
+			if len(commenterMock.posts) != 1 {
+				t.Errorf("the skipped head must not be re-analysed; got %d posts", len(commenterMock.posts))
+			}
+			last := commenterMock.labelCalls[len(commenterMock.labelCalls)-1]
+			if last.HeadSHA != "h1" || last.Outcome != bridgegithub.OutcomeSuccess {
+				t.Fatalf("label after the force-push back = %+v, want flux-success on h1 from its recorded outcomes", last)
+			}
+		})
+	}
+}
+
+// A skipped head with no recorded outcome (its analysis hasn't delivered, or
+// the records expired) must not touch the labels: there is nothing to
+// aggregate, and an empty aggregate would clear them.
+func TestProcess_PRLabel_SkippedHeadWithoutOutcomesWritesNothing(t *testing.T) {
+	commenterMock := &fakeCommenter{}
+	proc := New(&config.Config{PRLabelEnabled: true}, nil, nil, nil, commenterMock, nil, dedupe.NewNoExpiry(16), slog.Default())
+	proc.reassertPRLabel(context.Background(), "owner", "repo", bridgegithub.PRInfo{Number: 42, HeadSHA: "h1"})
+	if len(commenterMock.labelCalls) != 0 {
+		t.Fatalf("label written for a head without recorded outcomes: %+v", commenterMock.labelCalls)
+	}
+}
+
+// An outcome computed for a head the PR has moved past (its lookup was cached
+// across a push) writes no label, and that is not a failure: there is nothing
+// to retry for a commit the PR no longer carries.
+func TestReconcileLabels_HeadMovedIsNotAFailure(t *testing.T) {
+	commenterMock := &fakeCommenter{labelErr: fmt.Errorf("%w: labels computed for h2, PR head is h1", bridgegithub.ErrPRHeadMoved)}
+	proc := New(&config.Config{PRLabelEnabled: true}, nil, nil, nil, commenterMock, nil, dedupe.NewNoExpiry(16), slog.Default())
+	if err := proc.reconcileLabels(context.Background(), "owner", "repo", "default/apps", "h2", 42, bridgegithub.OutcomeWarning); err != nil {
+		t.Fatalf("reconcileLabels for a moved head = %v, want nil (nothing to retry)", err)
+	}
+}
+
 // TestProcess_TablesPrecedeLLMNarrative pins the design contract: the
 // bridge stamps the kstatus tables on TOP of the comment (matching the
 // no-LLM body), and the LLM's narrative is appended BELOW them. Tables on

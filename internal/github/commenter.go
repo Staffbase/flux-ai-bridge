@@ -1724,6 +1724,13 @@ const (
 // event reconciles the labels again.
 var ErrPRLabelsLocked = errors.New("PR labels are being reconciled by another replica")
 
+// ErrPRHeadMoved reports that SetPRLabels wrote nothing because the PR's live
+// head is no longer the commit the outcome was computed for: the PR lookup
+// behind it was cached, and a push or force-push moved the head since. The
+// outcome describes a commit the PR doesn't carry, so there is nothing to
+// retry; the current head's own events label it.
+var ErrPRHeadMoved = errors.New("PR head moved past the analysed commit")
+
 // Outcome is the bridge's classification of a Kustomization analysis.
 // Mirrors the marker emoji vocabulary in processor.buildKstatusBody
 // (✅ / ❌ / ⚠️) but as an enum the GitHub layer can switch on without
@@ -1797,6 +1804,14 @@ const (
 // the record can't be dropped before the first label write.
 // The in-memory backend serves one replica and grants the lock at once.
 //
+// Before it changes a label, it reads the PR's live head: the head SHA the
+// caller passes comes from the cached PR lookup (up to PRsForCommitTTL old),
+// so after a push or force-push an analysis of the old head could otherwise
+// overwrite the labels of the head the PR now carries. When they differ,
+// nothing is written and ErrPRHeadMoved is returned. The read runs only when a
+// write is due (an unchanged outcome returns before it), and an empty head on
+// either side skips the check.
+//
 // Any other API error is returned to the caller. The caller (processor)
 // treats label failures as non-fatal — the comment has already been
 // posted at that point, so a label hiccup shouldn't tank the pipeline.
@@ -1847,6 +1862,17 @@ func (c *Commenter) SetPRLabels(ctx context.Context, owner, repo string, prNumbe
 	ctx, cancel := context.WithDeadline(ctx, lockDeadline)
 	defer cancel()
 	metrics.FetchCacheMisses.WithLabelValues("pr_outcome").Inc()
+
+	if headSHA != "" {
+		pr, resp, err := c.client.PullRequests.Get(ctx, owner, repo, prNumber)
+		recordRateLimit(resp, err)
+		if err != nil {
+			return fmt.Errorf("read PR head before the label write: %w", err)
+		}
+		if live := pr.GetHead().GetSHA(); live != "" && !strings.EqualFold(live, headSHA) {
+			return fmt.Errorf("%w: labels computed for %s, PR head is %s", ErrPRHeadMoved, headSHA, live)
+		}
+	}
 
 	var add, remove []string
 	switch outcome {

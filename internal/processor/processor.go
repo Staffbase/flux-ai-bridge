@@ -397,6 +397,7 @@ func (p *Processor) Process(ctx context.Context, event eventv1.Event, sha string
 			p.logger.Info("PR already analysed at this head; skipping",
 				"owner", owner, "repo", repo, "pr", pr.Number, "head_sha", pr.HeadSHA)
 			metrics.PRsSkipped.WithLabelValues("deduped").Inc()
+			p.reassertPRLabel(ctx, owner, repo, pr)
 			continue
 		}
 		// Both the failed-only skip and the re-eval cap below key off the
@@ -431,6 +432,7 @@ func (p *Processor) Process(ctx context.Context, event eventv1.Event, sha string
 				"owner", owner, "repo", repo, "pr", pr.Number, "head_sha", pr.HeadSHA)
 			metrics.PRsSkipped.WithLabelValues("reeval_skipped_healthy").Inc()
 			p.dedupe.RecordPROutcome(event.InvolvedObject.Namespace, event.InvolvedObject.Name, pr.Number, pr.HeadSHA, lastOutcome, p.outcomeRecordTTL(lastOutcome))
+			p.reassertPRLabel(ctx, owner, repo, pr)
 			continue
 		}
 		// Re-eval cap: the budget meters FAILING analyses only. An admitted head
@@ -1241,6 +1243,30 @@ func (p *Processor) reconcileLabels(ctx context.Context, owner, repo, scope, hea
 	return p.applyPRLabel(ctx, owner, repo, prNumber, headSHA, outcome)
 }
 
+// reassertPRLabel rewrites the PR's label from the outcomes already recorded
+// for pr.HeadSHA, on an event whose analysis is skipped because this head was
+// analysed before. Without it, a PR whose head returns to an analysed commit
+// (a force-push back) keeps the label last written for the commit it left,
+// since the skipped head never reaches delivery again. A head with no recorded
+// outcome is left alone: its analysis hasn't delivered yet, or the records
+// expired, and its own delivery labels it. The write is cheap when nothing
+// changed: SetPRLabels returns before any GitHub call when its record already
+// holds this head's aggregate, which also keeps a reviewer's manual label
+// removal standing for the head. A failure is logged only; a later event
+// retries.
+func (p *Processor) reassertPRLabel(ctx context.Context, owner, repo string, pr bridgegithub.PRInfo) {
+	if !p.cfg.PRLabelEnabled || pr.HeadSHA == "" {
+		return
+	}
+	if len(p.dedupe.ScopeOutcomes(owner, repo, pr.Number, pr.HeadSHA)) == 0 {
+		return
+	}
+	if err := p.applyPRLabel(ctx, owner, repo, pr.Number, pr.HeadSHA, bridgegithub.OutcomeNone); err != nil {
+		p.logger.Debug("PR label re-assert on a skipped head failed; a later event retries",
+			"owner", owner, "repo", repo, "pr", pr.Number, "head_sha", pr.HeadSHA, "error", err.Error())
+	}
+}
+
 // applyPRLabel computes the PR-global aggregate from the per-head scope outcomes
 // and writes it — EXCEPT a SUCCESS aggregate is held until every Kustomization
 // in the PR's roster has reported for THIS head (anti-flap).
@@ -1353,6 +1379,14 @@ func (p *Processor) prLabelAggregate(owner, repo string, prNumber int, headSHA s
 // writePRLabels sets the PR's labels to agg and logs the result.
 func (p *Processor) writePRLabels(ctx context.Context, owner, repo string, prNumber int, headSHA string, agg bridgegithub.Outcome) error {
 	if err := p.commenter.SetPRLabels(ctx, owner, repo, prNumber, headSHA, agg); err != nil {
+		// The PR moved to another head since its (cached) lookup: this
+		// aggregate describes a commit the PR no longer carries, so nothing is
+		// written and nothing needs a retry. The current head's events label it.
+		if errors.Is(err, bridgegithub.ErrPRHeadMoved) {
+			p.logger.Info("PR label not written: the PR head moved past the analysed commit",
+				"owner", owner, "repo", repo, "pr", prNumber, "head_sha", headSHA, "aggregate", string(agg), "detail", err.Error())
+			return nil
+		}
 		// Another replica is reconciling this PR's labels: expected with
 		// several replicas, and the returned error makes a later event retry.
 		if errors.Is(err, bridgegithub.ErrPRLabelsLocked) {
