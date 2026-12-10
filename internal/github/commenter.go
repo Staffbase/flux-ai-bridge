@@ -836,13 +836,17 @@ func (c *Commenter) cachedPRsForCommit(ctx context.Context, cacheKey string) ([]
 // false instead of the error: they are this commit's own PRs, and failing the
 // lookup would leave them without a comment until the walk recovers. Without
 // direct matches the walk's error is returned.
+//
+// Finally, open PRs whose head commit isn't part of sha are dropped (see
+// keepDeployedHeads).
 func (c *Commenter) resolvePRsForCommit(ctx context.Context, owner, repo, sha string, obs *observedAt) (prs []PRInfo, complete bool, err error) {
 	direct, err := c.listPRsForCommit(ctx, owner, repo, sha, obs)
 	if err != nil {
 		return nil, false, err
 	}
 	complete = true
-	walked, err := c.walkMergeParents(ctx, owner, repo, sha, obs)
+	onRevision := map[string]struct{}{strings.ToLower(sha): {}}
+	walked, err := c.walkMergeParents(ctx, owner, repo, sha, obs, onRevision)
 	if err != nil {
 		if len(direct) == 0 {
 			return nil, false, err
@@ -850,9 +854,6 @@ func (c *Commenter) resolvePRsForCommit(ctx context.Context, owner, repo, sha st
 		slog.Default().Warn("parent walk failed; using the commit's direct PR matches",
 			"owner", owner, "repo", repo, "sha", sha, "prs", len(direct), "error", err.Error())
 		complete = false
-	}
-	if len(direct) == 0 {
-		return walked, complete, nil
 	}
 	seen := make(map[int]struct{}, len(direct))
 	for _, pr := range direct {
@@ -865,7 +866,92 @@ func (c *Commenter) resolvePRsForCommit(ctx context.Context, owner, repo, sha st
 			out = append(out, pr)
 		}
 	}
-	return out, complete, nil
+	out, checked, err := c.keepDeployedHeads(ctx, owner, repo, sha, out, onRevision)
+	if err != nil {
+		return nil, false, err
+	}
+	return out, complete && checked, nil
+}
+
+// keepDeployedHeads drops the open PRs whose head commit isn't part of sha,
+// the revision being deployed. GitHub's commit-to-PR lookup returns every PR
+// whose head contains a commit, so a stacked PR (one based on another PR's
+// branch) comes back with its parent's merged tip, and so does a PR pushed
+// past the commit that was deployed. Their changed files are not on the
+// cluster, so judging them at sha would report on code that isn't deployed.
+//
+// onRevision holds commits the resolution already knows are part of sha (sha
+// itself and the commits the parent walk visited), which settles the usual
+// case, a PR found through its own merged head, without a call. Any other
+// head costs one compare call (cached by headInRevision). Merged and closed
+// PRs, and PRs without a head, are kept as they are: there's nothing of
+// theirs left to deploy, or nothing to check.
+//
+// A compare that fails for another reason than a rate limit drops the PR
+// for this lookup (fail-closed, like an unreadable file list) and reports
+// checked false, so the result isn't cached and the next event checks again.
+// A rate limit or the lookup's own cancellation fails the lookup.
+func (c *Commenter) keepDeployedHeads(ctx context.Context, owner, repo, sha string, prs []PRInfo, onRevision map[string]struct{}) (kept []PRInfo, checked bool, err error) {
+	checked = true
+	kept = make([]PRInfo, 0, len(prs))
+	for _, pr := range prs {
+		if pr.Merged || pr.State != "open" || pr.HeadSHA == "" {
+			kept = append(kept, pr)
+			continue
+		}
+		if _, ok := onRevision[strings.ToLower(pr.HeadSHA)]; ok {
+			kept = append(kept, pr)
+			continue
+		}
+		in, err := c.headInRevision(ctx, owner, repo, pr.HeadSHA, sha)
+		if err != nil {
+			// A cancelled lookup fails too: waiters on the shared resolution
+			// retry on an error, but would take a list without the PR as final.
+			if IsRateLimit(err) || ctx.Err() != nil {
+				return nil, false, err
+			}
+			slog.Default().Warn("skipping PR: can't tell whether its head is part of the deployed revision",
+				"owner", owner, "repo", repo, "pr", pr.Number, "head_sha", pr.HeadSHA, "sha", sha, "error", err.Error())
+			checked = false
+			continue
+		}
+		if !in {
+			slog.Default().Debug("skipping PR: its head is not part of the deployed revision (a stacked PR, or a push not deployed yet)",
+				"owner", owner, "repo", repo, "pr", pr.Number, "head_sha", pr.HeadSHA, "sha", sha)
+			metrics.PRsSkipped.WithLabelValues("head_not_deployed").Inc()
+			continue
+		}
+		kept = append(kept, pr)
+	}
+	return kept, checked, nil
+}
+
+// headInRevision reports whether head is part of revision's history (an
+// ancestor of it, or the same commit), from one compare call. Both commits
+// are immutable, so the answer is cached with the commit TTL.
+func (c *Commenter) headInRevision(ctx context.Context, owner, repo, head, revision string) (bool, error) {
+	cacheKey := "head-in-rev:" + owner + "/" + repo + "/" + strings.ToLower(head) + "/" + strings.ToLower(revision)
+	if data, hit := c.cache.Get(ctx, cacheKey); hit {
+		metrics.FetchCacheHits.WithLabelValues("head_in_rev").Inc()
+		return string(data) == "1", nil
+	}
+	metrics.FetchCacheMisses.WithLabelValues("head_in_rev").Inc()
+	// One commit per page keeps the response small; status is present
+	// regardless.
+	cmp, resp, err := c.client.Repositories.CompareCommits(ctx, owner, repo, head, revision, &gh.ListOptions{PerPage: 1})
+	recordRateLimit(resp, err)
+	if err != nil {
+		return false, fmt.Errorf("compare %s...%s: %w", head, revision, err)
+	}
+	// "ahead": revision has head plus more commits; "identical": the same
+	// commit. "behind" and "diverged" mean head has commits revision lacks.
+	in := cmp.GetStatus() == "ahead" || cmp.GetStatus() == "identical"
+	val := []byte("0")
+	if in {
+		val = []byte("1")
+	}
+	c.cache.Put(ctx, cacheKey, val, c.commitTTL)
+	return in, nil
 }
 
 // observedAt tracks when the oldest PR lookup a resolution used was fetched
@@ -991,7 +1077,11 @@ func (c *Commenter) listPRsForCommit(ctx context.Context, owner, repo, sha strin
 // autodev where consecutive dev-branch advances re-walk the same
 // ancestors. Commit metadata is truly immutable; the entries' TTL
 // (COMMIT_TTL, default 1h) only bounds the cache's growth.
-func (c *Commenter) walkMergeParents(ctx context.Context, owner, repo, sha string, obs *observedAt) ([]PRInfo, error) {
+//
+// Every parent the walk reads is part of sha's history; each is added to
+// onRevision, so keepDeployedHeads can confirm a PR whose head is one of them
+// without a call.
+func (c *Commenter) walkMergeParents(ctx context.Context, owner, repo, sha string, obs *observedAt, onRevision map[string]struct{}) ([]PRInfo, error) {
 	seen := map[int]struct{}{}
 	var out []PRInfo
 	current := sha
@@ -1000,6 +1090,9 @@ func (c *Commenter) walkMergeParents(ctx context.Context, owner, repo, sha strin
 		parents, err := c.getCommitParents(ctx, owner, repo, current)
 		if err != nil {
 			return out, fmt.Errorf("get commit %s: %w", current, err)
+		}
+		for _, parent := range parents {
+			onRevision[strings.ToLower(parent)] = struct{}{}
 		}
 		if len(parents) < 2 {
 			return out, nil
