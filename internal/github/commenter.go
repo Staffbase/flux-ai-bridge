@@ -20,6 +20,7 @@
 package github
 
 import (
+	"cmp"
 	"context"
 	"crypto/sha256"
 	"encoding/base64"
@@ -352,18 +353,6 @@ func NewCommenter(cfg AuthConfig, opts Options) (*Commenter, error) {
 	} else if commitTTL == 0 && opts.Cache != nil {
 		commitTTL = defaultCommitTTL
 	}
-	labelSuccess := opts.PRLabelSuccess
-	if labelSuccess == "" {
-		labelSuccess = DefaultPRLabelSuccess
-	}
-	labelFailure := opts.PRLabelFailure
-	if labelFailure == "" {
-		labelFailure = DefaultPRLabelFailure
-	}
-	labelWarning := opts.PRLabelWarning
-	if labelWarning == "" {
-		labelWarning = DefaultPRLabelWarning
-	}
 	return &Commenter{
 		client:          ghClient,
 		appClient:       appClient,
@@ -374,9 +363,9 @@ func NewCommenter(cfg AuthConfig, opts Options) (*Commenter, error) {
 		prsForCommitTTL: prsTTL,
 		blobParser:      opts.BlobResourceParser,
 		commitTTL:       commitTTL,
-		labelSuccess:    labelSuccess,
-		labelFailure:    labelFailure,
-		labelWarning:    labelWarning,
+		labelSuccess:    cmp.Or(opts.PRLabelSuccess, DefaultPRLabelSuccess),
+		labelFailure:    cmp.Or(opts.PRLabelFailure, DefaultPRLabelFailure),
+		labelWarning:    cmp.Or(opts.PRLabelWarning, DefaultPRLabelWarning),
 		postLocks:       make(map[string]*sync.Mutex),
 	}, nil
 }
@@ -708,7 +697,7 @@ func (c *Commenter) FindPRsForCommit(ctx context.Context, owner, repo, sha strin
 	// matters when the bridge tracks many Kustomizations off one busy branch.
 	// Same short TTL as the PR-lookup cache (the result carries mutable PR
 	// state/labels), including the empty case (negative cache).
-	cacheKey := "prs-walk:" + owner + "/" + repo + "/" + sha
+	cacheKey := repoKey("prs-walk", owner, repo, sha)
 	if cached, hit := c.cachedPRsForCommit(ctx, cacheKey); hit {
 		metrics.FetchCacheHits.WithLabelValues("prs_walk").Inc()
 		return cached, nil
@@ -930,28 +919,23 @@ func (c *Commenter) keepDeployedHeads(ctx context.Context, owner, repo, sha stri
 // ancestor of it, or the same commit), from one compare call. Both commits
 // are immutable, so the answer is cached with the commit TTL.
 func (c *Commenter) headInRevision(ctx context.Context, owner, repo, head, revision string) (bool, error) {
-	cacheKey := "head-in-rev:" + owner + "/" + repo + "/" + strings.ToLower(head) + "/" + strings.ToLower(revision)
-	if data, hit := c.cache.Get(ctx, cacheKey); hit {
-		metrics.FetchCacheHits.WithLabelValues("head_in_rev").Inc()
-		return string(data) == "1", nil
-	}
-	metrics.FetchCacheMisses.WithLabelValues("head_in_rev").Inc()
-	// One commit per page keeps the response small; status is present
-	// regardless.
-	cmp, resp, err := c.client.Repositories.CompareCommits(ctx, owner, repo, head, revision, &gh.ListOptions{PerPage: 1})
-	recordRateLimit(resp, err)
-	if err != nil {
-		return false, fmt.Errorf("compare %s...%s: %w", head, revision, err)
-	}
-	// "ahead": revision has head plus more commits; "identical": the same
-	// commit. "behind" and "diverged" mean head has commits revision lacks.
-	in := cmp.GetStatus() == "ahead" || cmp.GetStatus() == "identical"
-	val := []byte("0")
-	if in {
-		val = []byte("1")
-	}
-	c.cache.Put(ctx, cacheKey, val, c.commitTTL)
-	return in, nil
+	cacheKey := repoKey("head-in-rev", owner, repo, strings.ToLower(head), strings.ToLower(revision))
+	val, err := c.cachedString(ctx, cacheKey, "head_in_rev", c.commitTTL, func() (string, error) {
+		// One commit per page keeps the response small; status is present
+		// regardless.
+		cmpRes, resp, err := c.client.Repositories.CompareCommits(ctx, owner, repo, head, revision, &gh.ListOptions{PerPage: 1})
+		recordRateLimit(resp, err)
+		if err != nil {
+			return "", fmt.Errorf("compare %s...%s: %w", head, revision, err)
+		}
+		// "ahead": revision has head plus more commits; "identical": the same
+		// commit. "behind" and "diverged" mean head has commits revision lacks.
+		if cmpRes.GetStatus() == "ahead" || cmpRes.GetStatus() == "identical" {
+			return "1", nil
+		}
+		return "0", nil
+	})
+	return val == "1", err
 }
 
 // observedAt tracks when the oldest PR lookup a resolution used was fetched
@@ -990,7 +974,7 @@ func (c *Commenter) listPRsForCommit(ctx context.Context, owner, repo, sha strin
 	// The "2" marks entries that carry their fetch time: a new prefix, not a
 	// format change under the old one, so replicas on either version during a
 	// rollout don't keep overwriting each other's entries.
-	cacheKey := "prs-for-commit2:" + owner + "/" + repo + "/" + sha
+	cacheKey := repoKey("prs-for-commit2", owner, repo, sha)
 	if c.prsForCommitTTL > 0 {
 		if data, hit := c.cache.Get(ctx, cacheKey); hit {
 			var cached prsForCommitEntry
@@ -1138,54 +1122,44 @@ func (c *Commenter) walkMergeParents(ctx context.Context, owner, repo, sha strin
 // move closer to sha, so a cached older one makes the walk a few hops longer,
 // never shorter.
 func (c *Commenter) defaultBranchMergeBase(ctx context.Context, owner, repo, sha string) string {
-	cacheKey := "merge-base:" + owner + "/" + repo + "/" + sha
-	if data, hit := c.cache.Get(ctx, cacheKey); hit {
-		metrics.FetchCacheHits.WithLabelValues("merge_base").Inc()
-		return string(data)
-	}
-	metrics.FetchCacheMisses.WithLabelValues("merge_base").Inc()
-	branch, err := c.defaultBranch(ctx, owner, repo)
-	if err != nil {
-		slog.Default().Debug("parent walk: default branch unknown; walking without a merge-base stop",
-			"owner", owner, "repo", repo, "error", err.Error())
-		return ""
-	}
-	// One commit per page keeps the response small; merge_base_commit is
-	// present regardless.
-	cmp, resp, err := c.client.Repositories.CompareCommits(ctx, owner, repo, branch, sha, &gh.ListOptions{PerPage: 1})
-	recordRateLimit(resp, err)
-	if err != nil {
-		slog.Default().Debug("parent walk: no merge base with the default branch; walking without a stop",
-			"owner", owner, "repo", repo, "branch", branch, "sha", sha, "error", err.Error())
-		return ""
-	}
-	base := cmp.GetMergeBaseCommit().GetSHA()
-	if base != "" {
-		c.cache.Put(ctx, cacheKey, []byte(base), c.commitTTL)
-	}
+	// Failures are logged and give "", which isn't cached: the next walk asks
+	// again.
+	base, _ := c.cachedString(ctx, repoKey("merge-base", owner, repo, sha), "merge_base", c.commitTTL, func() (string, error) {
+		branch, err := c.defaultBranch(ctx, owner, repo)
+		if err != nil {
+			slog.Default().Debug("parent walk: default branch unknown; walking without a merge-base stop",
+				"owner", owner, "repo", repo, "error", err.Error())
+			return "", nil
+		}
+		// One commit per page keeps the response small; merge_base_commit is
+		// present regardless.
+		cmpRes, resp, err := c.client.Repositories.CompareCommits(ctx, owner, repo, branch, sha, &gh.ListOptions{PerPage: 1})
+		recordRateLimit(resp, err)
+		if err != nil {
+			slog.Default().Debug("parent walk: no merge base with the default branch; walking without a stop",
+				"owner", owner, "repo", repo, "branch", branch, "sha", sha, "error", err.Error())
+			return "", nil
+		}
+		return cmpRes.GetMergeBaseCommit().GetSHA(), nil
+	})
 	return base
 }
 
 // defaultBranch returns the repository's default branch name, cached with the
 // commit TTL (it changes rarely, and a stale name only weakens the walk stop).
 func (c *Commenter) defaultBranch(ctx context.Context, owner, repo string) (string, error) {
-	cacheKey := "default-branch:" + owner + "/" + repo
-	if data, hit := c.cache.Get(ctx, cacheKey); hit {
-		metrics.FetchCacheHits.WithLabelValues("default_branch").Inc()
-		return string(data), nil
-	}
-	metrics.FetchCacheMisses.WithLabelValues("default_branch").Inc()
-	r, resp, err := c.client.Repositories.Get(ctx, owner, repo)
-	recordRateLimit(resp, err)
-	if err != nil {
-		return "", err
-	}
-	branch := r.GetDefaultBranch()
-	if branch == "" {
-		return "", errors.New("repository reports no default branch")
-	}
-	c.cache.Put(ctx, cacheKey, []byte(branch), c.commitTTL)
-	return branch, nil
+	return c.cachedString(ctx, repoKey("default-branch", owner, repo), "default_branch", c.commitTTL, func() (string, error) {
+		r, resp, err := c.client.Repositories.Get(ctx, owner, repo)
+		recordRateLimit(resp, err)
+		if err != nil {
+			return "", err
+		}
+		branch := r.GetDefaultBranch()
+		if branch == "" {
+			return "", errors.New("repository reports no default branch")
+		}
+		return branch, nil
+	})
 }
 
 // getCommitParents returns the SHAs of the given commit's parents (in
@@ -1199,33 +1173,20 @@ func (c *Commenter) defaultBranch(ctx context.Context, owner, repo string) (stri
 // best-effort, and a transient cache failure shouldn't be confused with
 // a real GitHub failure.
 func (c *Commenter) getCommitParents(ctx context.Context, owner, repo, sha string) ([]string, error) {
-	cacheKey := "commit:" + owner + "/" + repo + "/" + sha
-	if data, hit := c.cache.Get(ctx, cacheKey); hit {
-		var parents []string
-		if err := json.Unmarshal(data, &parents); err == nil {
-			metrics.FetchCacheHits.WithLabelValues("commit").Inc()
-			return parents, nil
+	// Immutable data, but TTL-bounded so the walk's ancestors don't
+	// accumulate forever in Redis (see commitTTL / defaultCommitTTL).
+	return cachedJSON(ctx, c.cache, repoKey("commit", owner, repo, sha), "commit", c.commitTTL, nil, func() ([]string, error) {
+		commit, resp, err := c.client.Repositories.GetCommit(ctx, owner, repo, sha, nil)
+		recordRateLimit(resp, err)
+		if err != nil {
+			return nil, err
 		}
-		// Malformed cache entry — log via metric and refetch. Treating
-		// this as a miss avoids a wedge where bad data permanently
-		// breaks lookups for one SHA.
-	}
-	metrics.FetchCacheMisses.WithLabelValues("commit").Inc()
-	commit, resp, err := c.client.Repositories.GetCommit(ctx, owner, repo, sha, nil)
-	recordRateLimit(resp, err)
-	if err != nil {
-		return nil, err
-	}
-	parents := make([]string, 0, len(commit.Parents))
-	for _, p := range commit.Parents {
-		parents = append(parents, p.GetSHA())
-	}
-	if encoded, err := json.Marshal(parents); err == nil {
-		// Immutable data, but TTL-bounded so the walk's ancestors don't
-		// accumulate forever in Redis (see commitTTL / defaultCommitTTL).
-		c.cache.Put(ctx, cacheKey, encoded, c.commitTTL)
-	}
-	return parents, nil
+		parents := make([]string, 0, len(commit.Parents))
+		for _, p := range commit.Parents {
+			parents = append(parents, p.GetSHA())
+		}
+		return parents, nil
+	})
 }
 
 // PostOrUpdateComment delivers the bridge's analysis to a PR. The comment is
@@ -1344,9 +1305,7 @@ func (c *Commenter) PostOrUpdateCommentKeyed(ctx context.Context, owner, repo, k
 			}
 			cctx, cancel := cleanupContext(ctx)
 			defer cancel()
-			delResp, derr := c.client.Issues.DeleteComment(cctx, owner, repo, lc.ID)
-			recordRateLimit(delResp, derr)
-			if derr != nil && (delResp == nil || delResp.StatusCode != http.StatusNotFound) {
+			if derr := c.deleteComment(cctx, owner, repo, lc.ID); derr != nil {
 				// The fresh comment is live, but its prior version is now an
 				// orphan. Leave the cache cold so the NEXT post takes the slow
 				// path and its list-based sweep removes the leftover — with
@@ -1401,20 +1360,14 @@ func (c *Commenter) PostOrUpdateCommentKeyed(ctx context.Context, owner, repo, k
 		// tolerated like the swap's below — the verdict is live, and failing
 		// the delivery would re-run the analysis to clean a leftover — but
 		// the cache stays cold so the next post re-sweeps.
-		swept := true
+		var older []int64
 		for _, cm := range mine {
-			if cm.GetID() == keep.GetID() {
-				continue
-			}
-			delResp, err := c.client.Issues.DeleteComment(ctx, owner, repo, cm.GetID())
-			recordRateLimit(delResp, err)
-			if err != nil && (delResp == nil || delResp.StatusCode != http.StatusNotFound) {
-				swept = false
-				slog.Default().Warn("duplicate PR comment delete failed; cache left cold so the next post re-sweeps",
-					"owner", owner, "repo", repo, "pr", prNumber, "comment_id", cm.GetID(), "error", err.Error())
+			if cm.GetID() != keep.GetID() {
+				older = append(older, cm.GetID())
 			}
 		}
-		if swept {
+		if c.sweepComments(ctx, owner, repo, prNumber, older,
+			"duplicate PR comment delete failed; cache left cold so the next post re-sweeps") {
 			c.cache.Put(ctx, cacheKey, encodeLastComment(keep.GetID(), hash), 0)
 		}
 		return nil
@@ -1435,17 +1388,12 @@ func (c *Commenter) PostOrUpdateCommentKeyed(ctx context.Context, owner, repo, k
 	}
 	cctx, cancel := cleanupContext(ctx)
 	defer cancel()
-	swept := true
+	prior := make([]int64, 0, len(mine))
 	for _, cm := range mine {
-		delResp, err := c.client.Issues.DeleteComment(cctx, owner, repo, cm.GetID())
-		recordRateLimit(delResp, err)
-		if err != nil && (delResp == nil || delResp.StatusCode != http.StatusNotFound) {
-			swept = false
-			slog.Default().Warn("prior PR comment delete failed during sweep; cache left cold so the next post re-sweeps",
-				"owner", owner, "repo", repo, "pr", prNumber, "comment_id", cm.GetID(), "error", err.Error())
-		}
+		prior = append(prior, cm.GetID())
 	}
-	if swept {
+	if c.sweepComments(cctx, owner, repo, prNumber, prior,
+		"prior PR comment delete failed during sweep; cache left cold so the next post re-sweeps") {
 		c.recordComment(cctx, cacheKey, newID, hash)
 	}
 	return nil
@@ -1491,7 +1439,7 @@ func (c *Commenter) CommentCurrent(ctx context.Context, owner, repo, kustomizati
 func (c *Commenter) commentDeleted(ctx context.Context, owner, repo string, prNumber int, id int64) bool {
 	_, resp, err := c.client.Issues.GetComment(ctx, owner, repo, id)
 	recordRateLimit(resp, err)
-	if err == nil || resp == nil || resp.StatusCode != http.StatusNotFound {
+	if !isNotFound(resp, err) {
 		return false
 	}
 	slog.Default().Info("bridge PR comment was deleted on GitHub; it will be posted again",
@@ -1591,10 +1539,8 @@ func (c *Commenter) RemoveComment(ctx context.Context, owner, repo, kustomizatio
 		}
 	}
 	for _, id := range ids {
-		delResp, derr := c.client.Issues.DeleteComment(ctx, owner, repo, id)
-		recordRateLimit(delResp, derr)
 		// A 404 means it's already gone (peer/user deleted it) — that's success.
-		if derr != nil && (delResp == nil || delResp.StatusCode != http.StatusNotFound) {
+		if derr := c.deleteComment(ctx, owner, repo, id); derr != nil {
 			return fmt.Errorf("remove comment %d: %w", id, derr)
 		}
 	}
@@ -1813,7 +1759,7 @@ func bodyHash(s string) string {
 // last posted for (PR, Kustomization scope)". Format kept stable so a
 // chart upgrade doesn't silently invalidate every operator's cache.
 func lastCommentCacheKey(owner, repo string, prNumber int, ns, name string) string {
-	return "last-comment:" + owner + "/" + repo + "/" + strconv.Itoa(prNumber) + "/" + ns + "/" + name
+	return repoKey("last-comment", owner, repo, strconv.Itoa(prNumber), ns, name)
 }
 
 // Default outcome label names. Used when Options.PRLabelSuccess/PRLabelFailure
@@ -2047,9 +1993,7 @@ func (c *Commenter) SetPRLabels(ctx context.Context, owner, repo string, prNumbe
 	// removal keeps the old name known and the next call retries it.
 	if hit {
 		if retired := c.retiredLabel(string(cached)); retired != "" {
-			resp, err := c.client.Issues.RemoveLabelForIssue(ctx, owner, repo, prNumber, url.PathEscape(retired))
-			recordRateLimit(resp, err)
-			if err != nil && (resp == nil || resp.StatusCode != http.StatusNotFound) {
+			if err := c.removeLabel(ctx, owner, repo, prNumber, retired); err != nil {
 				return fmt.Errorf("remove renamed label %q: %w", retired, err)
 			}
 		}
@@ -2072,17 +2016,7 @@ func (c *Commenter) SetPRLabels(ctx context.Context, owner, repo string, prNumbe
 		}
 	}
 	for _, label := range remove {
-		// go-github puts the label into the URL path verbatim, so `status/failed`
-		// would hit `.../labels/status/failed` and `a#b` `.../labels/a` — both
-		// 404, read below as "not on the PR", leaving the stale label in place.
-		resp, err := c.client.Issues.RemoveLabelForIssue(ctx, owner, repo, prNumber, url.PathEscape(label))
-		recordRateLimit(resp, err)
-		if err != nil {
-			// 404 = label wasn't on the PR; treat as no-op so the
-			// success/failure transitions stay idempotent across replays.
-			if resp != nil && resp.StatusCode == http.StatusNotFound {
-				continue
-			}
+		if err := c.removeLabel(ctx, owner, repo, prNumber, label); err != nil {
 			return fmt.Errorf("remove label %q: %w", label, err)
 		}
 	}
@@ -2233,7 +2167,7 @@ func (c *Commenter) labelCooldown(ctx context.Context, key string) error {
 // wrote to this PR". PR-global (no Kustomization scope) because the
 // label is PR-global.
 func prOutcomeCacheKey(owner, repo string, prNumber int) string {
-	return "pr-outcome:" + owner + "/" + repo + "/" + strconv.Itoa(prNumber)
+	return repoKey("pr-outcome", owner, repo, strconv.Itoa(prNumber))
 }
 
 // PRFile is the per-file PR data the processor needs for inventory-based
@@ -2267,47 +2201,38 @@ func (c *Commenter) ListPRFiles(ctx context.Context, owner, repo string, prNumbe
 	// each is a fresh paginated GET /pulls/{n}/files per event, a major
 	// chunk of the rate-limit budget on a busy repo. We only cache when the
 	// head SHA is known (empty → always fetch, never cache a stale list).
-	cacheKey := ""
-	if headSHA != "" {
-		cacheKey = "pr-files:" + owner + "/" + repo + "/" + strconv.Itoa(prNumber) + "/" + headSHA
-		if data, hit := c.cache.Get(ctx, cacheKey); hit {
-			var cached []PRFile
-			if err := json.Unmarshal(data, &cached); err == nil && !missingPreviousPath(cached) {
-				metrics.FetchCacheHits.WithLabelValues("pr_files").Inc()
-				return cached, nil
+	fetch := func() ([]PRFile, error) {
+		var out []PRFile
+		opt := &gh.ListOptions{PerPage: 100}
+		for {
+			files, resp, err := c.client.PullRequests.ListFiles(ctx, owner, repo, prNumber, opt)
+			recordRateLimit(resp, err)
+			if err != nil {
+				return nil, fmt.Errorf("list pr files: %w", err)
 			}
-		}
-		metrics.FetchCacheMisses.WithLabelValues("pr_files").Inc()
-	}
-	var out []PRFile
-	opt := &gh.ListOptions{PerPage: 100}
-	for {
-		files, resp, err := c.client.PullRequests.ListFiles(ctx, owner, repo, prNumber, opt)
-		recordRateLimit(resp, err)
-		if err != nil {
-			return nil, fmt.Errorf("list pr files: %w", err)
-		}
-		for _, f := range files {
-			if name := f.GetFilename(); name != "" {
-				out = append(out, PRFile{
-					Path:         name,
-					BlobSHA:      f.GetSHA(),
-					Status:       f.GetStatus(),
-					PreviousPath: f.GetPreviousFilename(),
-				})
+			for _, f := range files {
+				if name := f.GetFilename(); name != "" {
+					out = append(out, PRFile{
+						Path:         name,
+						BlobSHA:      f.GetSHA(),
+						Status:       f.GetStatus(),
+						PreviousPath: f.GetPreviousFilename(),
+					})
+				}
 			}
-		}
-		if resp == nil || resp.NextPage == 0 {
-			break
-		}
-		opt.Page = resp.NextPage
-	}
-	if cacheKey != "" {
-		if encoded, err := json.Marshal(out); err == nil {
-			c.cache.Put(ctx, cacheKey, encoded, 0) // immutable per head → no TTL
+			if resp == nil || resp.NextPage == 0 {
+				return out, nil
+			}
+			opt.Page = resp.NextPage
 		}
 	}
-	return out, nil
+	if headSHA == "" {
+		return fetch()
+	}
+	// Immutable per head → no TTL. An entry cached before PreviousPath was
+	// recorded is refetched.
+	cacheKey := repoKey("pr-files", owner, repo, strconv.Itoa(prNumber), headSHA)
+	return cachedJSON(ctx, c.cache, cacheKey, "pr_files", 0, func(files []PRFile) bool { return !missingPreviousPath(files) }, fetch)
 }
 
 // missingPreviousPath reports whether a cached file list predates PreviousPath:
@@ -2344,26 +2269,15 @@ func (c *Commenter) BlobResourceIDs(ctx context.Context, owner, repo, sha string
 		return nil, fmt.Errorf("blob resource parser not configured")
 	}
 	// "2": entries now carry the parser's unparseable sentinel; older ones
-	// don't, so they must not be read back.
-	cacheKey := "blobrefs2:" + owner + "/" + repo + "/" + sha
-	if data, hit := c.cache.Get(ctx, cacheKey); hit {
-		var ids []string
-		if err := json.Unmarshal(data, &ids); err == nil {
-			metrics.FetchCacheHits.WithLabelValues("blobrefs").Inc()
-			return ids, nil
+	// don't, so they must not be read back. Derived from an immutable blob →
+	// no TTL.
+	return cachedJSON(ctx, c.cache, repoKey("blobrefs2", owner, repo, sha), "blobrefs", 0, nil, func() ([]string, error) {
+		content, err := c.getBlob(ctx, owner, repo, sha)
+		if err != nil {
+			return nil, err
 		}
-		// Malformed entry — treat as a miss and refetch rather than wedge.
-	}
-	metrics.FetchCacheMisses.WithLabelValues("blobrefs").Inc()
-	content, err := c.getBlob(ctx, owner, repo, sha)
-	if err != nil {
-		return nil, err
-	}
-	ids := c.blobParser(content)
-	if encoded, err := json.Marshal(ids); err == nil {
-		c.cache.Put(ctx, cacheKey, encoded, 0) // derived from immutable blob → no TTL
-	}
-	return ids, nil
+		return c.blobParser(content), nil
+	})
 }
 
 // BaseFileResourceIDs returns the inventory IDs declared in a file as it exists
@@ -2384,28 +2298,15 @@ func (c *Commenter) BaseFileResourceIDs(ctx context.Context, owner, repo, path, 
 	if c.blobParser == nil {
 		return nil, fmt.Errorf("blob resource parser not configured")
 	}
-	cacheKey := "basefileids2:" + owner + "/" + repo + "/" + ref + "/" + path // "2": see BlobResourceIDs
-	if data, hit := c.cache.Get(ctx, cacheKey); hit {
-		var ids []string
-		if err := json.Unmarshal(data, &ids); err == nil {
-			metrics.FetchCacheHits.WithLabelValues("basefileids").Inc()
-			return ids, nil
+	// "2": see BlobResourceIDs. ref is an immutable commit SHA → no TTL.
+	cacheKey := repoKey("basefileids2", owner, repo, ref, path)
+	return cachedJSON(ctx, c.cache, cacheKey, "basefileids", 0, nil, func() ([]string, error) {
+		content, found, err := c.getContentsAtRef(ctx, owner, repo, path, ref)
+		if err != nil || !found {
+			return nil, err
 		}
-		// Malformed entry — treat as a miss and refetch rather than wedge.
-	}
-	metrics.FetchCacheMisses.WithLabelValues("basefileids").Inc()
-	content, found, err := c.getContentsAtRef(ctx, owner, repo, path, ref)
-	if err != nil {
-		return nil, err
-	}
-	var ids []string
-	if found {
-		ids = c.blobParser(content)
-	}
-	if encoded, err := json.Marshal(ids); err == nil {
-		c.cache.Put(ctx, cacheKey, encoded, 0) // ref is an immutable commit SHA → no TTL
-	}
-	return ids, nil
+		return c.blobParser(content), nil
+	})
 }
 
 // getContentsAtRef fetches a single file's decoded bytes at a git ref. found is
@@ -2416,7 +2317,7 @@ func (c *Commenter) getContentsAtRef(ctx context.Context, owner, repo, path, ref
 	fileContent, _, resp, err := c.client.Repositories.GetContents(ctx, owner, repo, path, &gh.RepositoryContentGetOptions{Ref: ref})
 	recordRateLimit(resp, err)
 	if err != nil {
-		if resp != nil && resp.StatusCode == http.StatusNotFound {
+		if isNotFound(resp, err) {
 			return nil, false, nil // absent at base → nothing to diff
 		}
 		return nil, false, fmt.Errorf("get contents %s@%s: %w", path, ref, err)
@@ -2454,4 +2355,92 @@ func (c *Commenter) getBlob(ctx context.Context, owner, repo, sha string) ([]byt
 		return decoded, nil
 	}
 	return []byte(content), nil
+}
+
+// repoKey builds a fetch-cache key: `<prefix>:<owner>/<repo>[/<part>...]`.
+func repoKey(prefix, owner, repo string, parts ...string) string {
+	return prefix + ":" + strings.Join(append([]string{owner, repo}, parts...), "/")
+}
+
+// cachedJSON returns the value cached under key, or runs fetch and caches its
+// result for ttl (0 = no expiry). A cached entry that doesn't decode, or that
+// valid (when set) rejects, counts as a miss and is fetched again rather than
+// wedging the lookup. metric is the fetch-cache metric label. A fetch error
+// is returned as it is and nothing is cached.
+func cachedJSON[T any](ctx context.Context, cache fetchcache.Cache, key, metric string, ttl time.Duration, valid func(T) bool, fetch func() (T, error)) (T, error) {
+	if data, hit := cache.Get(ctx, key); hit {
+		var v T
+		if err := json.Unmarshal(data, &v); err == nil && (valid == nil || valid(v)) {
+			metrics.FetchCacheHits.WithLabelValues(metric).Inc()
+			return v, nil
+		}
+	}
+	metrics.FetchCacheMisses.WithLabelValues(metric).Inc()
+	v, err := fetch()
+	if err != nil {
+		return v, err
+	}
+	if encoded, err := json.Marshal(v); err == nil {
+		cache.Put(ctx, key, encoded, ttl)
+	}
+	return v, nil
+}
+
+// cachedString is cachedJSON for a value stored as raw bytes. An empty value
+// is returned but not cached, so the next call fetches again.
+func (c *Commenter) cachedString(ctx context.Context, key, metric string, ttl time.Duration, fetch func() (string, error)) (string, error) {
+	if data, hit := c.cache.Get(ctx, key); hit {
+		metrics.FetchCacheHits.WithLabelValues(metric).Inc()
+		return string(data), nil
+	}
+	metrics.FetchCacheMisses.WithLabelValues(metric).Inc()
+	v, err := fetch()
+	if err == nil && v != "" {
+		c.cache.Put(ctx, key, []byte(v), ttl)
+	}
+	return v, err
+}
+
+// isNotFound reports whether a GitHub call failed with 404.
+func isNotFound(resp *gh.Response, err error) bool {
+	return err != nil && resp != nil && resp.StatusCode == http.StatusNotFound
+}
+
+// deleteComment deletes a PR comment. A comment that is already gone (404:
+// deleted by a peer replica or a person) counts as deleted.
+func (c *Commenter) deleteComment(ctx context.Context, owner, repo string, id int64) error {
+	resp, err := c.client.Issues.DeleteComment(ctx, owner, repo, id)
+	recordRateLimit(resp, err)
+	if isNotFound(resp, err) {
+		return nil
+	}
+	return err
+}
+
+// sweepComments deletes the comments ids and reports whether all are gone.
+// A failed delete is logged with failMsg, and the sweep goes on with the next.
+func (c *Commenter) sweepComments(ctx context.Context, owner, repo string, prNumber int, ids []int64, failMsg string) bool {
+	swept := true
+	for _, id := range ids {
+		if err := c.deleteComment(ctx, owner, repo, id); err != nil {
+			swept = false
+			slog.Default().Warn(failMsg, "owner", owner, "repo", repo, "pr", prNumber, "comment_id", id, "error", err.Error())
+		}
+	}
+	return swept
+}
+
+// removeLabel removes a label from a PR. A label that isn't on the PR (404)
+// counts as removed, so the outcome transitions stay idempotent across
+// replays.
+func (c *Commenter) removeLabel(ctx context.Context, owner, repo string, prNumber int, label string) error {
+	// go-github puts the label into the URL path verbatim, so `status/failed`
+	// would hit `.../labels/status/failed` and `a#b` `.../labels/a` — both
+	// 404, read as "not on the PR", leaving the stale label in place.
+	resp, err := c.client.Issues.RemoveLabelForIssue(ctx, owner, repo, prNumber, url.PathEscape(label))
+	recordRateLimit(resp, err)
+	if isNotFound(resp, err) {
+		return nil
+	}
+	return err
 }
