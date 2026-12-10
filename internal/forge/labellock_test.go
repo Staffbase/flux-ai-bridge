@@ -12,14 +12,11 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-package github_test
+package forge_test
 
 import (
 	"context"
-	"encoding/json"
 	"errors"
-	"net/http"
-	"strconv"
 	"strings"
 	"sync/atomic"
 	"testing"
@@ -29,6 +26,7 @@ import (
 	"github.com/redis/go-redis/v9"
 	"github.com/staffbase/flux-ai-bridge/internal/fetchcache"
 	"github.com/staffbase/flux-ai-bridge/internal/forge"
+	"github.com/staffbase/flux-ai-bridge/internal/forge/forgetest"
 )
 
 const (
@@ -49,20 +47,31 @@ func labelReplicas(t *testing.T) (*miniredis.Miniredis, fetchcache.Cache, fetchc
 		fetchcache.NewRedis(client, "fc:", time.Second, 0)
 }
 
-// labelCallMux counts the label writes on PR 42 and runs onWrite on each.
-func labelCallMux(calls *atomic.Int32, onWrite func()) *http.ServeMux {
-	mux := http.NewServeMux()
-	handle := func(w http.ResponseWriter, _ *http.Request) {
-		calls.Add(1)
-		if onWrite != nil {
-			onWrite()
+// labelCallFake returns a fake that counts the label writes on PR 42 and
+// runs onWrite on each.
+func labelCallFake(calls *atomic.Int32, onWrite func()) *forgetest.FakeDriver {
+	fake := forgetest.NewFakeDriver(forgetest.Seed{})
+	fake.SetHook(func(_ context.Context, c forgetest.Call) error {
+		if c.PR == 42 && isLabelWrite(c) {
+			calls.Add(1)
+			if onWrite != nil {
+				onWrite()
+			}
 		}
-		w.Header().Set("Content-Type", "application/json")
-		_ = json.NewEncoder(w).Encode([]any{})
+		return nil
+	})
+	return fake
+}
+
+// rateLimitedLabels is a hook that answers every label add with a rate limit
+// whose quota resets at reset.
+func rateLimitedLabels(reset time.Time) func(context.Context, forgetest.Call) error {
+	return func(_ context.Context, c forgetest.Call) error {
+		if c.Method == "AddLabels" {
+			return &forge.RateLimitError{Reset: reset, Err: errors.New("API rate limit exceeded")}
+		}
+		return nil
 	}
-	mux.HandleFunc("/api/v3/repos/owner/repo/issues/42/labels", handle)
-	mux.HandleFunc("/api/v3/repos/owner/repo/issues/42/labels/", handle)
-	return mux
 }
 
 // Two replicas reconciling the same PR's labels at once could interleave
@@ -80,7 +89,7 @@ func TestSetPRLabels_SkipsWhileAnotherReplicaHoldsTheLock(t *testing.T) {
 	}
 
 	var calls atomic.Int32
-	c := newCommenterWithOptions(t, labelCallMux(&calls, nil), forge.Options{Cache: replicaA})
+	c := newTestCommenter(labelCallFake(&calls, nil), forge.Options{Cache: replicaA})
 	err = c.SetPRLabels(ctx, "owner", "repo", 42, "h1", forge.OutcomeFailure)
 	if !errors.Is(err, forge.ErrPRLabelsLocked) {
 		t.Fatalf("SetPRLabels while locked: err = %v, want ErrPRLabelsLocked", err)
@@ -114,12 +123,12 @@ func TestSetPRLabels_SkipsWhileAnotherReplicaHoldsTheLock(t *testing.T) {
 func TestSetPRLabels_HoldsTheLockWhileWriting(t *testing.T) {
 	mr, replicaA, _ := labelReplicas(t)
 	var calls, unlocked atomic.Int32
-	mux := labelCallMux(&calls, func() {
+	fake := labelCallFake(&calls, func() {
 		if !mr.Exists(labelLockKey) {
 			unlocked.Add(1)
 		}
 	})
-	c := newCommenterWithOptions(t, mux, forge.Options{Cache: replicaA})
+	c := newTestCommenter(fake, forge.Options{Cache: replicaA})
 	if err := c.SetPRLabels(context.Background(), "owner", "repo", 42, "h1", forge.OutcomeSuccess); err != nil {
 		t.Fatalf("SetPRLabels: %v", err)
 	}
@@ -137,7 +146,7 @@ func TestSetPRLabels_UnchangedOutcomeIgnoresTheLock(t *testing.T) {
 	_, replicaA, replicaB := labelReplicas(t)
 	ctx := context.Background()
 	var calls atomic.Int32
-	c := newCommenterWithOptions(t, labelCallMux(&calls, nil), forge.Options{Cache: replicaA})
+	c := newTestCommenter(labelCallFake(&calls, nil), forge.Options{Cache: replicaA})
 	if err := c.SetPRLabels(ctx, "owner", "repo", 42, "h1", forge.OutcomeSuccess); err != nil {
 		t.Fatalf("first SetPRLabels: %v", err)
 	}
@@ -162,13 +171,10 @@ func TestSetPRLabels_UnchangedOutcomeIgnoresTheLock(t *testing.T) {
 // record is kept, and the current head still labels normally.
 func TestSetPRLabels_SkipsWhenTheHeadMoved(t *testing.T) {
 	var calls atomic.Int32
-	mux := labelCallMux(&calls, nil)
-	mux.HandleFunc("/api/v3/repos/owner/repo/pulls/42", func(w http.ResponseWriter, _ *http.Request) {
-		w.Header().Set("Content-Type", "application/json")
-		_ = json.NewEncoder(w).Encode(map[string]any{"number": 42, "state": "open", "head": map[string]any{"sha": "H1"}})
-	})
+	fake := labelCallFake(&calls, nil)
+	fake.SetPRHead(42, "H1")
 	store := fetchcache.NewLRU(64)
-	c := newCommenterWithOptions(t, mux, forge.Options{Cache: store})
+	c := newTestCommenter(fake, forge.Options{Cache: store})
 	ctx := context.Background()
 
 	err := c.SetPRLabels(ctx, "owner", "repo", 42, "h2", forge.OutcomeWarning)
@@ -198,24 +204,22 @@ func TestSetPRLabels_SkipsWhenTheHeadMoved(t *testing.T) {
 func TestSetPRLabels_RateLimitCoolsDownEveryReplica(t *testing.T) {
 	_, replicaA, replicaB := labelReplicas(t)
 	ctx := context.Background()
-	reset := time.Now().Add(10 * time.Minute).Unix()
+	reset := time.Now().Add(10 * time.Minute)
 
-	limited := http.NewServeMux()
-	limited.HandleFunc("/api/v3/repos/owner/repo/issues/42/labels", func(w http.ResponseWriter, _ *http.Request) {
-		w.Header().Set("Content-Type", "application/json")
-		w.Header().Set("X-RateLimit-Limit", "5000")
-		w.Header().Set("X-RateLimit-Remaining", "0")
-		w.Header().Set("X-RateLimit-Reset", strconv.FormatInt(reset, 10))
-		w.WriteHeader(http.StatusForbidden)
-		_ = json.NewEncoder(w).Encode(map[string]any{"message": "API rate limit exceeded"})
-	})
-	a := newCommenterWithOptions(t, limited, forge.Options{Cache: replicaA})
+	// One forge behind both replicas: rate-limited for replica A's write.
+	fake := forgetest.NewFakeDriver(forgetest.Seed{})
+	fake.SetHook(rateLimitedLabels(reset))
+	a := newTestCommenter(fake, forge.Options{Cache: replicaA})
 	if err := a.SetPRLabels(ctx, "owner", "repo", 42, "h1", forge.OutcomeFailure); forge.RateLimitCooldown(err) == 0 {
 		t.Fatalf("rate-limited label write: err = %v, want a rate-limit error", err)
 	}
 
 	var calls atomic.Int32
-	b := newCommenterWithOptions(t, labelCallMux(&calls, nil), forge.Options{Cache: replicaB})
+	fake.SetHook(func(context.Context, forgetest.Call) error {
+		calls.Add(1)
+		return nil
+	})
+	b := newTestCommenter(fake, forge.Options{Cache: replicaB})
 	err := b.SetPRLabels(ctx, "owner", "repo", 42, "h1", forge.OutcomeSuccess)
 	var cooling *forge.PRLabelCooldownError
 	if !errors.As(err, &cooling) {
@@ -256,17 +260,10 @@ func (o orderCache) TryLock(ctx context.Context, key string, ttl time.Duration) 
 // the release, another replica could take the lock in between and call GitHub
 // before the cooldown exists.
 func TestSetPRLabels_CooldownStoredBeforeTheLockIsReleased(t *testing.T) {
-	limited := http.NewServeMux()
-	limited.HandleFunc("/api/v3/repos/owner/repo/issues/42/labels", func(w http.ResponseWriter, _ *http.Request) {
-		w.Header().Set("Content-Type", "application/json")
-		w.Header().Set("X-RateLimit-Limit", "5000")
-		w.Header().Set("X-RateLimit-Remaining", "0")
-		w.Header().Set("X-RateLimit-Reset", strconv.FormatInt(time.Now().Add(10*time.Minute).Unix(), 10))
-		w.WriteHeader(http.StatusForbidden)
-		_ = json.NewEncoder(w).Encode(map[string]any{"message": "API rate limit exceeded"})
-	})
+	fake := forgetest.NewFakeDriver(forgetest.Seed{})
+	fake.SetHook(rateLimitedLabels(time.Now().Add(10 * time.Minute)))
 	var log []string
-	c := newCommenterWithOptions(t, limited, forge.Options{Cache: orderCache{Cache: fetchcache.NewLRU(64), log: &log}})
+	c := newTestCommenter(fake, forge.Options{Cache: orderCache{Cache: fetchcache.NewLRU(64), log: &log}})
 	if err := c.SetPRLabels(context.Background(), "owner", "repo", 42, "h1", forge.OutcomeFailure); forge.RateLimitCooldown(err) == 0 {
 		t.Fatalf("rate-limited label write: err = %v, want a rate-limit error", err)
 	}
@@ -286,7 +283,7 @@ func TestSetPRLabels_CooldownRecheckedUnderTheLock(t *testing.T) {
 	cache := orderCache{Cache: store, log: &log, onLock: func() {
 		store.Put(ctx, "pr-outcome:owner/repo/42:cooldown", []byte(time.Now().Add(5*time.Minute).Format(time.RFC3339Nano)), 5*time.Minute)
 	}}
-	c := newCommenterWithOptions(t, labelCallMux(&calls, nil), forge.Options{Cache: cache})
+	c := newTestCommenter(labelCallFake(&calls, nil), forge.Options{Cache: cache})
 	err := c.SetPRLabels(ctx, "owner", "repo", 42, "h1", forge.OutcomeSuccess)
 	if !errors.As(err, new(*forge.PRLabelCooldownError)) {
 		t.Fatalf("err = %v, want PRLabelCooldownError from the check under the lock", err)
@@ -311,7 +308,7 @@ func (lockErrCache) TryLock(context.Context, string, time.Duration) (func(), boo
 func TestSetPRLabels_LockBackendErrorWritesNoLabels(t *testing.T) {
 	var calls atomic.Int32
 	store := fetchcache.NewLRU(64)
-	c := newCommenterWithOptions(t, labelCallMux(&calls, nil), forge.Options{Cache: lockErrCache{store}})
+	c := newTestCommenter(labelCallFake(&calls, nil), forge.Options{Cache: lockErrCache{store}})
 	err := c.SetPRLabels(context.Background(), "owner", "repo", 42, "h1", forge.OutcomeFailure)
 	if err == nil {
 		t.Fatal("SetPRLabels with a failing lock backend returned nil; want an error so the event retries")
@@ -334,7 +331,7 @@ func TestSetPRLabels_BackendDownWritesNoLabels(t *testing.T) {
 	mr, replicaA, _ := labelReplicas(t)
 	mr.SetError("ERR boom")
 	var calls atomic.Int32
-	c := newCommenterWithOptions(t, labelCallMux(&calls, nil), forge.Options{Cache: replicaA})
+	c := newTestCommenter(labelCallFake(&calls, nil), forge.Options{Cache: replicaA})
 	if err := c.SetPRLabels(context.Background(), "owner", "repo", 42, "h1", forge.OutcomeFailure); err == nil {
 		t.Fatal("SetPRLabels with the backend down returned nil; want an error so the event retries")
 	}

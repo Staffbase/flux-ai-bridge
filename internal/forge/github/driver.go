@@ -32,7 +32,6 @@ import (
 	"github.com/bradleyfalzon/ghinstallation/v2"
 	gh "github.com/google/go-github/v62/github"
 	"github.com/staffbase/flux-ai-bridge/internal/forge"
-	"github.com/staffbase/flux-ai-bridge/internal/forge/httputil"
 	"github.com/staffbase/flux-ai-bridge/internal/metrics"
 )
 
@@ -106,9 +105,9 @@ func New(cfg AuthConfig) (*Driver, error) {
 	if err != nil {
 		return nil, fmt.Errorf("github app transport: %w", err)
 	}
-	httpClient := &http.Client{Transport: tr, Timeout: requestTimeout, CheckRedirect: httputil.SameOriginRedirect}
+	httpClient := &http.Client{Transport: tr, Timeout: requestTimeout, CheckRedirect: forge.SameOriginRedirect}
 	ghClient := gh.NewClient(httpClient)
-	appClient := gh.NewClient(&http.Client{Transport: appTr, Timeout: requestTimeout, CheckRedirect: httputil.SameOriginRedirect})
+	appClient := gh.NewClient(&http.Client{Transport: appTr, Timeout: requestTimeout, CheckRedirect: forge.SameOriginRedirect})
 	if cfg.BaseURL != "" {
 		var err error
 		ghClient, err = ghClient.WithEnterpriseURLs(cfg.BaseURL, cfg.BaseURL)
@@ -140,7 +139,7 @@ func newAppTransport(cfg AuthConfig) (*ghinstallation.Transport, *ghinstallation
 		appTr *ghinstallation.AppsTransport
 		err   error
 	)
-	base := &httputil.CountingTransport{Base: http.DefaultTransport, Requests: metrics.GitHubAPIRequests}
+	base := &forge.CountingTransport{Base: http.DefaultTransport, Requests: metrics.GitHubAPIRequests}
 	if cfg.AppPrivateKeyFile != "" {
 		appTr, err = ghinstallation.NewAppsTransportKeyFromFile(base, cfg.AppID, cfg.AppPrivateKeyFile)
 	} else {
@@ -336,13 +335,13 @@ func (d *Driver) ListPRFiles(ctx context.Context, owner, repo string, pr forge.P
 	return out, nil
 }
 
-// FileContent fetches the decoded bytes of a git blob by SHA. go-github
-// returns the API's encoded content as-is, so a "base64" blob is decoded
-// here.
-func (d *Driver) FileContent(ctx context.Context, owner, repo, sha string) ([]byte, error) {
-	blob, resp, err := d.client.Git.GetBlob(ctx, owner, repo, sha)
+// FileContent fetches the decoded bytes of a git blob; ref is its SHA.
+// go-github returns the API's encoded content as-is, so a "base64" blob is
+// decoded here.
+func (d *Driver) FileContent(ctx context.Context, owner, repo, ref string) ([]byte, error) {
+	blob, resp, err := d.client.Git.GetBlob(ctx, owner, repo, ref)
 	if err := check(resp, err); err != nil {
-		return nil, fmt.Errorf("get blob %s: %w", sha, err)
+		return nil, fmt.Errorf("get blob %s: %w", ref, err)
 	}
 	if blob == nil {
 		return nil, nil
@@ -351,7 +350,7 @@ func (d *Driver) FileContent(ctx context.Context, owner, repo, sha string) ([]by
 	if blob.GetEncoding() == "base64" {
 		decoded, derr := base64.StdEncoding.DecodeString(content)
 		if derr != nil {
-			return nil, fmt.Errorf("decode blob %s: %w", sha, derr)
+			return nil, fmt.Errorf("decode blob %s: %w", ref, derr)
 		}
 		return decoded, nil
 	}

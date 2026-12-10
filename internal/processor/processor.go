@@ -2405,7 +2405,7 @@ func (p *Processor) prTouchesInventory(ctx context.Context, owner, repo string, 
 			if forge.IsRateLimit(berr) {
 				return false, false, false, nil, berr
 			}
-			p.logger.Warn("FileResourceIDs failed; treating file as no-overlap",
+			p.logger.Warn("BlobResourceIDs failed; treating file as no-overlap",
 				"pr", prNumber, "path", f.Path, "sha", f.ContentRef, "error", berr.Error())
 			// Couldn't read this file — the overall "no match" verdict is no
 			// longer trustworthy, so block any destructive cleanup.

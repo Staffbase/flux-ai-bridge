@@ -12,8 +12,7 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-// Package httputil holds the HTTP plumbing every forge driver shares.
-package httputil
+package forge
 
 import (
 	"fmt"

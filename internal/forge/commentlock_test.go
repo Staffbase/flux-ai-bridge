@@ -12,33 +12,29 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-package github_test
+package forge_test
 
 import (
 	"context"
-	"net/http"
 	"strings"
 	"sync/atomic"
 	"testing"
 	"time"
 
 	"github.com/staffbase/flux-ai-bridge/internal/forge"
+	"github.com/staffbase/flux-ai-bridge/internal/forge/forgetest"
 )
 
-// parkFirstCreate wraps a replica's view of srv: once armed, the first
-// comment create (by any replica) closes parked and is held for hold.
-func parkFirstCreate(srv *commentServer, armed, taken *atomic.Bool, parked chan struct{}, hold time.Duration) *http.ServeMux {
-	inner := srv.mux()
-	outer := http.NewServeMux()
-	outer.HandleFunc("/", func(w http.ResponseWriter, r *http.Request) {
-		if r.Method == http.MethodPost && strings.HasSuffix(r.URL.Path, "/issues/42/comments") &&
-			armed.Load() && taken.CompareAndSwap(false, true) {
+// parkFirstCreate sets a hook on fake: once armed, the first comment create
+// (by any replica) closes parked and is held for hold.
+func parkFirstCreate(fake *forgetest.FakeDriver, armed, taken *atomic.Bool, parked chan struct{}, hold time.Duration) {
+	fake.SetHook(func(_ context.Context, c forgetest.Call) error {
+		if c.Method == "CreateComment" && c.PR == 42 && armed.Load() && taken.CompareAndSwap(false, true) {
 			close(parked)
 			time.Sleep(hold)
 		}
-		inner.ServeHTTP(w, r)
+		return nil
 	})
-	return outer
 }
 
 // Two replicas posting different states for the same PR and scope at once
@@ -51,11 +47,12 @@ func TestPostOrUpdateComment_SerializesSwapsAcrossReplicas(t *testing.T) {
 	mr, replicaA, replicaB := labelReplicas(t)
 	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
 	defer cancel()
-	srv := &commentServer{live: map[int64]string{}, nextID: 1}
+	fake := forgetest.NewFakeDriver(forgetest.Seed{})
 	var armed, taken atomic.Bool
 	parked := make(chan struct{})
-	a := newCommenterWithOptions(t, parkFirstCreate(srv, &armed, &taken, parked, 300*time.Millisecond), forge.Options{Cache: replicaA})
-	b := newCommenterWithOptions(t, parkFirstCreate(srv, &armed, &taken, parked, 300*time.Millisecond), forge.Options{Cache: replicaB})
+	parkFirstCreate(fake, &armed, &taken, parked, 300*time.Millisecond)
+	a := newTestCommenter(fake, forge.Options{Cache: replicaA})
+	b := newTestCommenter(fake, forge.Options{Cache: replicaB})
 
 	if err := a.PostOrUpdateComment(ctx, "owner", "repo", "apps", "api", 42, "state 0"); err != nil {
 		t.Fatalf("seed: %v", err)
@@ -74,14 +71,13 @@ func TestPostOrUpdateComment_SerializesSwapsAcrossReplicas(t *testing.T) {
 	if err := recvErr(t, doneB, "replica B"); err != nil {
 		t.Fatalf("replica B: %v", err)
 	}
-	srv.mu.Lock()
-	defer srv.mu.Unlock()
-	if len(srv.live) != 1 {
-		t.Fatalf("want one comment after both swaps, got %d: %v", len(srv.live), srv.live)
+	live := fake.Comments(42)
+	if len(live) != 1 {
+		t.Fatalf("want one comment after both swaps, got %d: %v", len(live), live)
 	}
-	for _, body := range srv.live {
-		if !strings.HasSuffix(body, "state 2") {
-			t.Fatalf("live comment = %q, want the later post (state 2)", body)
+	for _, cm := range live {
+		if !strings.HasSuffix(cm.Body, "state 2") {
+			t.Fatalf("live comment = %q, want the later post (state 2)", cm.Body)
 		}
 	}
 	if mr.Exists("fc:last-comment:owner/repo/42/apps/api:lock") {

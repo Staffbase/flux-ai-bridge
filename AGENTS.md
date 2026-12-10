@@ -72,6 +72,8 @@ that test code shells out to. Never rely on the kubeconfig current-context. The 
   stashing the fix.
 - e2e scenarios must survive repeat runs on the same cluster. Use unique PR numbers per run (see `setScenario` in
   `e2e/e2e_test.go`).
+- Test the shared forge code (`internal/forge`) on `forgetest.FakeDriver`, not over HTTP. A driver package tests its
+  own mapping, runs `forgetest.RunDriverContract`, and keeps a few integration tests of the shared code on top of it.
 - Write invisible characters as escapes (`\u200b`), not as literals. staticcheck ST1018 rejects the literals.
 
 ## Open source

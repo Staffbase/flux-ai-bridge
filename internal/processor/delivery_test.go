@@ -496,9 +496,9 @@ func TestDeliver_LabelCooldownSurvivesLaterCommentError(t *testing.T) {
 	for _, suppress := range []bool{false, true} {
 		commenterMock := &perPRErrCommenter{
 			fakeCommenter: &fakeCommenter{},
-			labelErrs: map[int]error{1: &forge.RateLimitError{RetryAfter: retryAfter, Err: errors.New("secondary rate limit")}},
-			postErrs:   map[int]error{2: errors.New("server error")},
-			removeErrs: map[int]error{2: errors.New("server error")},
+			labelErrs:     map[int]error{1: &forge.RateLimitError{RetryAfter: retryAfter, Err: errors.New("secondary rate limit")}},
+			postErrs:      map[int]error{2: errors.New("server error")},
+			removeErrs:    map[int]error{2: errors.New("server error")},
 		}
 		proc := New(&config.Config{PRLabelEnabled: true}, nil, nil, nil, commenterMock, nil, dedupe.NewNoExpiry(16), slog.Default())
 		cooldown, err := proc.deliver(context.Background(), prDelivery{
