@@ -23,7 +23,7 @@ import (
 
 	eventv1 "github.com/fluxcd/pkg/apis/event/v1beta1"
 	"github.com/staffbase/flux-ai-bridge/internal/config"
-	bridgegithub "github.com/staffbase/flux-ai-bridge/internal/github"
+	"github.com/staffbase/flux-ai-bridge/internal/forge"
 	"github.com/staffbase/flux-ai-bridge/internal/readiness"
 	corev1 "k8s.io/api/core/v1"
 )
@@ -78,8 +78,8 @@ func TestProcess_SkipsPRWhenFilesNotInInventory(t *testing.T) {
 	analyzerMock := &fakeAnalyzer{result: "should not be reached"}
 	commenterMock := &fakeCommenter{
 		prNumber: 42,
-		prFiles: []bridgegithub.PRFile{
-			{Path: "infra/cert-manager/release.yaml", BlobSHA: "blob-unrelated", Status: "modified"},
+		prFiles: []forge.PRFile{
+			{Path: "infra/cert-manager/release.yaml", ContentRef: "blob-unrelated", Status: "modified"},
 		},
 		blobs: map[string][]byte{
 			"blob-unrelated": []byte(unrelatedHelmRelease),
@@ -114,8 +114,8 @@ func TestProcess_PostsWhenFileDeclaresInventoryResource(t *testing.T) {
 	analyzerMock := &fakeAnalyzer{result: "## Status\nAll resources ready."}
 	commenterMock := &fakeCommenter{
 		prNumber: 42,
-		prFiles: []bridgegithub.PRFile{
-			{Path: "apps/blackbox-exporter/release.yaml", BlobSHA: "blob-blackbox", Status: "modified"},
+		prFiles: []forge.PRFile{
+			{Path: "apps/blackbox-exporter/release.yaml", ContentRef: "blob-blackbox", Status: "modified"},
 		},
 		blobs: map[string][]byte{
 			"blob-blackbox": []byte(blackboxHelmRelease),
@@ -152,15 +152,15 @@ func TestProcess_AutodevBatch_OnlyTargetsPRDeclaringInventoryResource(t *testing
 	analyzerMock := &fakeAnalyzer{result: "## Status\nNot healthy.\n## Root Cause\nx\n## Next steps to fix\n1. y"}
 
 	commenterMock := &fakeCommenter{
-		prs: []bridgegithub.PRInfo{
+		prs: []forge.PRInfo{
 			{Number: 101, State: "open"},
 			{Number: 102, State: "open"}, // declares the matching HelmRelease
 			{Number: 103, State: "open"},
 		},
-		filesByPR: map[int][]bridgegithub.PRFile{
-			101: {{Path: "infra/cert-manager/release.yaml", BlobSHA: "blob-unrelated"}},
-			102: {{Path: "apps/blackbox-exporter/release.yaml", BlobSHA: "blob-blackbox"}},
-			103: {{Path: "apps/api/deployment.yaml", BlobSHA: "blob-unrelated-2"}},
+		filesByPR: map[int][]forge.PRFile{
+			101: {{Path: "infra/cert-manager/release.yaml", ContentRef: "blob-unrelated"}},
+			102: {{Path: "apps/blackbox-exporter/release.yaml", ContentRef: "blob-blackbox"}},
+			103: {{Path: "apps/api/deployment.yaml", ContentRef: "blob-unrelated-2"}},
 		},
 		blobs: map[string][]byte{
 			"blob-unrelated":   []byte(unrelatedHelmRelease),
@@ -220,8 +220,8 @@ status:
 		prNumber: 42,
 		// PR changes a HelmRelease — a resource type that doesn't appear
 		// in the umbrella's inventory.
-		prFiles: []bridgegithub.PRFile{
-			{Path: "apps/blackbox-exporter/release.yaml", BlobSHA: "blob-blackbox"},
+		prFiles: []forge.PRFile{
+			{Path: "apps/blackbox-exporter/release.yaml", ContentRef: "blob-blackbox"},
 		},
 		blobs: map[string][]byte{
 			"blob-blackbox": []byte(blackboxHelmRelease),
@@ -256,8 +256,8 @@ func TestProcess_SkipsPRWithoutRequiredLabel(t *testing.T) {
 	analyzerMock := &fakeAnalyzer{result: "should not be reached"}
 	commenterMock := &fakeCommenter{
 		prNumber: 42,
-		prFiles: []bridgegithub.PRFile{
-			{Path: "apps/blackbox-exporter/release.yaml", BlobSHA: "blob-blackbox"},
+		prFiles: []forge.PRFile{
+			{Path: "apps/blackbox-exporter/release.yaml", ContentRef: "blob-blackbox"},
 		},
 		blobs: map[string][]byte{
 			"blob-blackbox": []byte(blackboxHelmRelease), // would match inventory
@@ -344,8 +344,8 @@ func TestProcess_KustomizationCR_NotAttributedToParent(t *testing.T) {
 	analyzerMock := &fakeAnalyzer{result: "should not be reached"}
 	commenterMock := &fakeCommenter{
 		prNumber: 42,
-		prFiles: []bridgegithub.PRFile{
-			{Path: "clusters/dev/child-kustomization.yaml", BlobSHA: "blob-cr", Status: "modified"},
+		prFiles: []forge.PRFile{
+			{Path: "clusters/dev/child-kustomization.yaml", ContentRef: "blob-cr", Status: "modified"},
 		},
 		blobs: map[string][]byte{"blob-cr": []byte(childKustomizationCR)},
 	}
@@ -375,8 +375,8 @@ func TestProcess_KustomizationCR_AttributedToTargetViaSelfMatch(t *testing.T) {
 	analyzerMock := &fakeAnalyzer{result: "## Status\nchild analysed."}
 	commenterMock := &fakeCommenter{
 		prNumber: 42,
-		prFiles: []bridgegithub.PRFile{
-			{Path: "clusters/dev/child-kustomization.yaml", BlobSHA: "blob-cr", Status: "modified"},
+		prFiles: []forge.PRFile{
+			{Path: "clusters/dev/child-kustomization.yaml", ContentRef: "blob-cr", Status: "modified"},
 		},
 		blobs: map[string][]byte{"blob-cr": []byte(childKustomizationCR)},
 	}
@@ -415,7 +415,7 @@ func TestProcess_KustomizationCR_SelfMatchOutsideItsBuild(t *testing.T) {
 			mcpMock := &fakeMCPClient{data: []byte(childOwnInventory)}
 			commenterMock := &fakeCommenter{
 				prNumber: 42,
-				prFiles:  []bridgegithub.PRFile{{Path: "clusters/dev/child-kustomization.yaml", BlobSHA: "blob-cr", Status: "modified"}},
+				prFiles:  []forge.PRFile{{Path: "clusters/dev/child-kustomization.yaml", ContentRef: "blob-cr", Status: "modified"}},
 				blobs:    map[string][]byte{"blob-cr": []byte(tc.blob)},
 			}
 			cfg := &config.Config{GitHubRepo: "owner/repo", LLMProvider: "none", CommentOnSuccess: true, ReadinessPollInterval: time.Millisecond, ReadinessPollTimeout: 10 * time.Millisecond}

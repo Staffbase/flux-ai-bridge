@@ -23,7 +23,7 @@ import (
 
 	eventv1 "github.com/fluxcd/pkg/apis/event/v1beta1"
 	"github.com/staffbase/flux-ai-bridge/internal/config"
-	bridgegithub "github.com/staffbase/flux-ai-bridge/internal/github"
+	"github.com/staffbase/flux-ai-bridge/internal/forge"
 	"github.com/staffbase/flux-ai-bridge/internal/readiness"
 	corev1 "k8s.io/api/core/v1"
 )
@@ -81,7 +81,7 @@ func TestProcess_MalformedAppliedRevisionDoesNotDefer(t *testing.T) {
 	mcpMock := &fakeMCPClient{data: []byte(malformedRevisionKustomization)}
 	commenterMock := &fakeCommenter{
 		prNumber: 5,
-		prFiles:  []bridgegithub.PRFile{{Path: "app.yaml", BlobSHA: "cm", Status: "modified"}},
+		prFiles:  []forge.PRFile{{Path: "app.yaml", ContentRef: "cm", Status: "modified"}},
 		blobs:    map[string][]byte{"cm": []byte("apiVersion: v1\nkind: ConfigMap\nmetadata:\n  name: app\n  namespace: ns\n")},
 	}
 	cfg := &config.Config{GitHubRepo: "owner/repo", LLMProvider: "none", PRLabelEnabled: true,
@@ -110,7 +110,7 @@ func TestProcess_DefersWhenRevisionNotApplied(t *testing.T) {
 	analyzerMock := &fakeAnalyzer{result: "should not be reached"}
 	commenterMock := &fakeCommenter{
 		prNumber: 5,
-		prFiles:  []bridgegithub.PRFile{{Path: "app.yaml", BlobSHA: "cm", Status: "modified"}},
+		prFiles:  []forge.PRFile{{Path: "app.yaml", ContentRef: "cm", Status: "modified"}},
 		blobs:    map[string][]byte{"cm": []byte("apiVersion: v1\nkind: ConfigMap\nmetadata:\n  name: app\n  namespace: ns\n")},
 	}
 	// LLM enabled (a real provider + a non-nil analyzer) so the assertion below
@@ -172,7 +172,7 @@ status:
 			mcpMock := &fakeMCPClient{data: []byte(tc.data), resources: map[string][]byte{"v1|ConfigMap|app|ns": cm}}
 			commenterMock := &fakeCommenter{
 				prNumber: 5,
-				prFiles:  []bridgegithub.PRFile{{Path: "app.yaml", BlobSHA: "cm", Status: "modified"}},
+				prFiles:  []forge.PRFile{{Path: "app.yaml", ContentRef: "cm", Status: "modified"}},
 				blobs:    map[string][]byte{"cm": cm},
 			}
 			cfg := &config.Config{GitHubRepo: "owner/repo", LLMProvider: "none", PRLabelEnabled: true,
@@ -211,7 +211,7 @@ func TestProcess_ProceedsWhenRevisionApplied(t *testing.T) {
 	mcpMock := &fakeMCPClient{data: []byte(appliedKustomization)}
 	commenterMock := &fakeCommenter{
 		prNumber: 5,
-		prFiles:  []bridgegithub.PRFile{{Path: "app.yaml", BlobSHA: "cm", Status: "modified"}},
+		prFiles:  []forge.PRFile{{Path: "app.yaml", ContentRef: "cm", Status: "modified"}},
 		blobs:    map[string][]byte{"cm": []byte("apiVersion: v1\nkind: ConfigMap\nmetadata:\n  name: app\n  namespace: ns\n")},
 	}
 	cfg := &config.Config{GitHubRepo: "owner/repo", LLMProvider: "none", PRLabelEnabled: true,
@@ -242,7 +242,7 @@ func TestProcess_RetryFooterOnNonGreenComment(t *testing.T) {
 		mcpMock := &fakeMCPClient{data: []byte(appliedKustomization)}
 		commenterMock := &fakeCommenter{
 			prNumber: 5,
-			prFiles:  []bridgegithub.PRFile{{Path: "app.yaml", BlobSHA: "cm", Status: "modified"}},
+			prFiles:  []forge.PRFile{{Path: "app.yaml", ContentRef: "cm", Status: "modified"}},
 			blobs:    map[string][]byte{"cm": []byte("apiVersion: v1\nkind: ConfigMap\nmetadata:\n  name: app\n  namespace: ns\n")},
 		}
 		cfg := &config.Config{
@@ -313,7 +313,7 @@ func TestProcess_DoesNotDeferFailureOrWaitEvents(t *testing.T) {
 			mcpMock := &fakeMCPClient{data: []byte(notYetAppliedKustomization)}
 			commenterMock := &fakeCommenter{
 				prNumber: 5,
-				prFiles:  []bridgegithub.PRFile{{Path: "app.yaml", BlobSHA: "cm", Status: "modified"}},
+				prFiles:  []forge.PRFile{{Path: "app.yaml", ContentRef: "cm", Status: "modified"}},
 				blobs:    map[string][]byte{"cm": []byte("apiVersion: v1\nkind: ConfigMap\nmetadata:\n  name: app\n  namespace: ns\n")},
 			}
 			cfg := &config.Config{GitHubRepo: "owner/repo", LLMProvider: "none", PRLabelEnabled: true,
@@ -386,7 +386,7 @@ func TestProcess_DefersGreenWhenRevisionMovedOnDuringAnalysis(t *testing.T) {
 			}
 			commenterMock := &fakeCommenter{
 				prNumber: 5,
-				prFiles:  []bridgegithub.PRFile{{Path: "app.yaml", BlobSHA: "cm", Status: "modified"}},
+				prFiles:  []forge.PRFile{{Path: "app.yaml", ContentRef: "cm", Status: "modified"}},
 				blobs:    map[string][]byte{"cm": cm},
 			}
 			cfg := &config.Config{GitHubRepo: "owner/repo", LLMProvider: "none", PRLabelEnabled: true, CommentOnSuccess: true,

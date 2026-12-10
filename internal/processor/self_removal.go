@@ -27,7 +27,7 @@ import (
 	eventv1 "github.com/fluxcd/pkg/apis/event/v1beta1"
 	"gopkg.in/yaml.v3"
 
-	bridgegithub "github.com/staffbase/flux-ai-bridge/internal/github"
+	"github.com/staffbase/flux-ai-bridge/internal/forge"
 	bridgesource "github.com/staffbase/flux-ai-bridge/internal/source"
 )
 
@@ -82,7 +82,7 @@ const prFilesCap = 3000
 //     rendered build knows every transform the file checks approximate.
 //
 // Only a rate-limit error is returned; every other failure is a "no".
-func (p *Processor) selfRemovalExpected(ctx context.Context, owner, repo string, event eventv1.Event, kspec kustomizationSpec, prs []bridgegithub.PRInfo) (string, map[int]bool, error) {
+func (p *Processor) selfRemovalExpected(ctx context.Context, owner, repo string, event eventv1.Event, kspec kustomizationSpec, prs []forge.PRInfo) (string, map[int]bool, error) {
 	parentName := kspec.Metadata.Labels[parentNameLabel]
 	parentNS := kspec.Metadata.Labels[parentNamespaceLabel]
 	if parentName == "" || parentNS == "" || len(prs) == 0 {
@@ -115,9 +115,9 @@ func (p *Processor) selfRemovalExpected(ctx context.Context, owner, repo string,
 	// child's workloads mustn't hold back the PR that deletes the child.
 	removing := map[int]bool{}
 	for _, pr := range prs {
-		files, err := p.commenter.ListPRFiles(ctx, owner, repo, pr.Number, pr.HeadSHA)
+		files, err := p.commenter.ListPRFiles(ctx, owner, repo, pr)
 		if err != nil {
-			if bridgegithub.IsRateLimit(err) {
+			if forge.IsRateLimit(err) {
 				return "", nil, err
 			}
 			continue
@@ -229,7 +229,7 @@ func (p *Processor) parentBuildPath(ctx context.Context, kspec kustomizationSpec
 // admits the PR to the self-removal check, which verifies the removal; Process
 // gives such a PR no other report. Only rate-limit errors are returned;
 // anything unreadable is a "no".
-func (p *Processor) prEditsOutSelf(ctx context.Context, owner, repo string, pr bridgegithub.PRInfo, files []bridgegithub.PRFile, name, parentPath string) (bool, error) {
+func (p *Processor) prEditsOutSelf(ctx context.Context, owner, repo string, pr forge.PRInfo, files []forge.PRFile, name, parentPath string) (bool, error) {
 	for _, f := range files {
 		basePath := f.Path
 		switch f.Status {
@@ -237,7 +237,7 @@ func (p *Processor) prEditsOutSelf(ctx context.Context, owner, repo string, pr b
 			if !pathWithin(f.Path, parentPath) {
 				continue
 			}
-			ids, err := p.commenter.BlobResourceIDs(ctx, owner, repo, f.BlobSHA)
+			ids, err := p.commenter.FileResourceIDs(ctx, owner, repo, f.ContentRef)
 			if err != nil {
 				return false, rateLimitOnly(err)
 			}
@@ -266,7 +266,7 @@ func (p *Processor) prEditsOutSelf(ctx context.Context, owner, repo string, pr b
 		if baseIDs, _ = splitParsedIDs(baseIDs); !couldBeSelf(baseIDs, name) {
 			continue
 		}
-		headIDs, err := p.commenter.BlobResourceIDs(ctx, owner, repo, f.BlobSHA)
+		headIDs, err := p.commenter.FileResourceIDs(ctx, owner, repo, f.ContentRef)
 		if err != nil {
 			return false, rateLimitOnly(err)
 		}
@@ -291,7 +291,7 @@ func (p *Processor) prEditsOutSelf(ctx context.Context, owner, repo string, pr b
 // the answer "no". Under parentPath no file is skipped by extension: kustomize
 // loads a referenced resource file whatever its name. Only rate-limit errors
 // are returned.
-func (p *Processor) prRemovesSelf(ctx context.Context, owner, repo string, pr bridgegithub.PRInfo, files []bridgegithub.PRFile, name, parentPath string) (bool, error) {
+func (p *Processor) prRemovesSelf(ctx context.Context, owner, repo string, pr forge.PRInfo, files []forge.PRFile, name, parentPath string) (bool, error) {
 	removed := false
 	for _, f := range files {
 		basePath := f.Path
@@ -310,7 +310,7 @@ func (p *Processor) prRemovesSelf(ctx context.Context, owner, repo string, pr br
 			if !inParent {
 				continue
 			}
-			ids, err := p.commenter.BlobResourceIDs(ctx, owner, repo, f.BlobSHA)
+			ids, err := p.commenter.FileResourceIDs(ctx, owner, repo, f.ContentRef)
 			if err != nil {
 				return false, rateLimitOnly(err)
 			}
@@ -319,10 +319,10 @@ func (p *Processor) prRemovesSelf(ctx context.Context, owner, repo string, pr br
 			}
 			continue
 		}
-		if f.BlobSHA == "" {
+		if f.ContentRef == "" {
 			return false, nil
 		}
-		ids, err := p.commenter.BlobResourceIDs(ctx, owner, repo, f.BlobSHA)
+		ids, err := p.commenter.FileResourceIDs(ctx, owner, repo, f.ContentRef)
 		if err != nil {
 			return false, rateLimitOnly(err)
 		}
@@ -545,8 +545,8 @@ func couldBeSelf(ids []string, name string) bool {
 }
 
 // withoutPRs returns prs minus those in drop.
-func withoutPRs(prs []bridgegithub.PRInfo, drop map[int]bool) []bridgegithub.PRInfo {
-	var out []bridgegithub.PRInfo
+func withoutPRs(prs []forge.PRInfo, drop map[int]bool) []forge.PRInfo {
+	var out []forge.PRInfo
 	for _, pr := range prs {
 		if !drop[pr.Number] {
 			out = append(out, pr)
@@ -556,8 +556,8 @@ func withoutPRs(prs []bridgegithub.PRInfo, drop map[int]bool) []bridgegithub.PRI
 }
 
 // onlyPRs returns the prs in keep.
-func onlyPRs(prs []bridgegithub.PRInfo, keep map[int]bool) []bridgegithub.PRInfo {
-	var out []bridgegithub.PRInfo
+func onlyPRs(prs []forge.PRInfo, keep map[int]bool) []forge.PRInfo {
+	var out []forge.PRInfo
 	for _, pr := range prs {
 		if keep[pr.Number] {
 			out = append(out, pr)
@@ -575,7 +575,7 @@ func pathWithin(path, dir string) bool {
 
 // rateLimitOnly passes a GitHub rate-limit error through and drops any other.
 func rateLimitOnly(err error) error {
-	if bridgegithub.IsRateLimit(err) {
+	if forge.IsRateLimit(err) {
 		return err
 	}
 	return nil

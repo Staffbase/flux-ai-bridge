@@ -102,7 +102,8 @@ If the pipeline errors at any step after a PR was marked, the processor rolls ba
 | `llm` | `internal/llm/interface.go` | `Analyzer` interface + `NewAnalyzer` factory |
 | `llm` | `internal/llm/claude.go` | Anthropic Claude implementation |
 | `llm` | `internal/llm/openai.go` | OpenAI-compatible implementation (Ollama / vLLM / Azure AI / Azure OpenAI Service / OpenAI) |
-| `github` | `internal/github/commenter.go` | Find PR by commit SHA (direct + merge-parent walk), idempotent comment delivery (skip-if-unchanged, else delete-and-recreate) |
+| `forge` | `internal/forge/` (`commenter.go`, `prlookup.go`, `comments.go`, `labels.go`, `files.go`) | Find PR by commit SHA (direct + merge-parent walk), idempotent comment delivery (skip-if-unchanged, else delete-and-recreate), outcome labels, and the caching around them. Calls the forge only through the `Driver` interface ([forge.go](../internal/forge/forge.go)) |
+| `forge/github` | `internal/forge/github/driver.go` | GitHub `Driver`: GitHub App auth, REST calls, rate-limit metrics; maps GitHub's rate-limit and 404 errors to the forge's |
 | `processor` | `internal/processor/processor.go` | Orchestrate MCP → readiness → failure-context → LLM → GitHub pipeline; wrap output with deterministic header/footer |
 | `skills` | `internal/skills/loader.go` | Load `/skills/SKILL.md` (the single file mounted from the ConfigMap rendered by [charts/flux-ai-bridge/templates/configmap-skill.yaml](../charts/flux-ai-bridge/templates/configmap-skill.yaml)) as the LLM system-prompt prefix; see [docs/skill.md](skill.md) for how to override or extend it |
 

@@ -24,7 +24,7 @@ import (
 	eventv1 "github.com/fluxcd/pkg/apis/event/v1beta1"
 	"github.com/staffbase/flux-ai-bridge/internal/config"
 	"github.com/staffbase/flux-ai-bridge/internal/dedupe"
-	bridgegithub "github.com/staffbase/flux-ai-bridge/internal/github"
+	"github.com/staffbase/flux-ai-bridge/internal/forge"
 	"github.com/staffbase/flux-ai-bridge/internal/readiness"
 	corev1 "k8s.io/api/core/v1"
 )
@@ -348,8 +348,8 @@ func discoveredChecker(f readiness.ResourceFetcher) *readiness.Checker {
 	}))
 }
 
-func lastLabel(calls []labelCall, pr int) (bridgegithub.Outcome, bool) {
-	var out bridgegithub.Outcome
+func lastLabel(calls []labelCall, pr int) (forge.Outcome, bool) {
+	var out forge.Outcome
 	found := false
 	for _, c := range calls {
 		if c.Number == pr {
@@ -372,8 +372,8 @@ func TestProcess_AttributesPrunedDeletionPR(t *testing.T) {
 	}
 	commenterMock := &fakeCommenter{
 		prNumber: 42,
-		prFiles: []bridgegithub.PRFile{
-			{Path: "apps/batch-jobs/base/nightly-cleanup-cj.yaml", BlobSHA: "cj-blob", Status: "removed"},
+		prFiles: []forge.PRFile{
+			{Path: "apps/batch-jobs/base/nightly-cleanup-cj.yaml", ContentRef: "cj-blob", Status: "removed"},
 		},
 		blobs: map[string][]byte{"cj-blob": []byte(deletedCronJobBlob)},
 	}
@@ -394,7 +394,7 @@ func TestProcess_AttributesPrunedDeletionPR(t *testing.T) {
 	if !ok {
 		t.Fatalf("expected a label on the pruned deletion PR; labelCalls=%v", commenterMock.labelCalls)
 	}
-	if got != bridgegithub.OutcomeSuccess {
+	if got != forge.OutcomeSuccess {
 		t.Errorf("pruned deletion PR label = %q, want success", got)
 	}
 }
@@ -418,8 +418,8 @@ func TestProcess_AttributesInPlaceResourceRemoval(t *testing.T) {
 	commenterMock := &fakeCommenter{
 		prNumber:  77,
 		prBaseSHA: "base-sha", // required for the in-place-removal diff
-		prFiles: []bridgegithub.PRFile{
-			{Path: policyPath, BlobSHA: "pol-head", Status: "modified"},
+		prFiles: []forge.PRFile{
+			{Path: policyPath, ContentRef: "pol-head", Status: "modified"},
 		},
 		blobs:     map[string][]byte{"pol-head": commentedOut}, // head declares nothing
 		baseFiles: map[string][]byte{policyPath: basePolicy},   // base declared the ClusterPolicy
@@ -441,7 +441,7 @@ func TestProcess_AttributesInPlaceResourceRemoval(t *testing.T) {
 	if !ok {
 		t.Fatalf("expected a label on the in-place-removal PR; labelCalls=%v", commenterMock.labelCalls)
 	}
-	if got != bridgegithub.OutcomeSuccess {
+	if got != forge.OutcomeSuccess {
 		t.Errorf("in-place-removal PR label = %q, want success", got)
 	}
 }
@@ -462,7 +462,7 @@ func TestProcess_InPlaceRemovalNotClaimedFromIncompleteHead(t *testing.T) {
 	commenterMock := &fakeCommenter{
 		prNumber:  77,
 		prBaseSHA: "base-sha",
-		prFiles:   []bridgegithub.PRFile{{Path: policyPath, BlobSHA: "pol-head", Status: "modified"}},
+		prFiles:   []forge.PRFile{{Path: policyPath, ContentRef: "pol-head", Status: "modified"}},
 		blobs:     map[string][]byte{"pol-head": wrapped},
 		baseFiles: map[string][]byte{policyPath: basePolicy},
 	}
@@ -499,7 +499,7 @@ func TestProcess_InPlaceRemovalNotAttributedWithoutPruneEvent(t *testing.T) {
 	commenterMock := &fakeCommenter{
 		prNumber:  77,
 		prBaseSHA: "base-sha",
-		prFiles:   []bridgegithub.PRFile{{Path: policyPath, BlobSHA: "pol-head", Status: "modified"}},
+		prFiles:   []forge.PRFile{{Path: policyPath, ContentRef: "pol-head", Status: "modified"}},
 		blobs:     map[string][]byte{"pol-head": commentedOut},
 		baseFiles: map[string][]byte{policyPath: basePolicy},
 	}
@@ -562,9 +562,9 @@ metadata:
 		prBaseSHA: "base-sha",
 		// Present-match file FIRST (would set presentMatch and skip the next
 		// file under the old short-circuit), commented-out removal SECOND.
-		prFiles: []bridgegithub.PRFile{
-			{Path: "apps/batch-jobs/base/kept-cm.yaml", BlobSHA: "kept-head", Status: "modified"},
-			{Path: "apps/batch-jobs/base/stuck-cm.yaml", BlobSHA: "stuck-head", Status: "modified"},
+		prFiles: []forge.PRFile{
+			{Path: "apps/batch-jobs/base/kept-cm.yaml", ContentRef: "kept-head", Status: "modified"},
+			{Path: "apps/batch-jobs/base/stuck-cm.yaml", ContentRef: "stuck-head", Status: "modified"},
 		},
 		blobs: map[string][]byte{
 			"kept-head":  keptCM,                                                   // still declares the kept ConfigMap → present match
@@ -591,7 +591,7 @@ metadata:
 	if !ok {
 		t.Fatalf("expected a label on the mixed PR; labelCalls=%v", commenterMock.labelCalls)
 	}
-	if got != bridgegithub.OutcomeWarning {
+	if got != forge.OutcomeWarning {
 		t.Errorf("mixed PR with a finalizer-stuck in-place removal label = %q, want warning", got)
 	}
 }
@@ -635,9 +635,9 @@ metadata:
 	commenterMock := &fakeCommenter{
 		prNumber:  89,
 		prBaseSHA: "base-sha",
-		prFiles: []bridgegithub.PRFile{
-			{Path: "apps/batch-jobs/base/kustomization.yaml", BlobSHA: "kustomization-head", Status: "modified"},
-			{Path: "apps/batch-jobs/base/stuck-cm.yaml", BlobSHA: "stuck-head", Status: "modified"},
+		prFiles: []forge.PRFile{
+			{Path: "apps/batch-jobs/base/kustomization.yaml", ContentRef: "kustomization-head", Status: "modified"},
+			{Path: "apps/batch-jobs/base/stuck-cm.yaml", ContentRef: "stuck-head", Status: "modified"},
 		},
 		blobs: map[string][]byte{
 			// Edited, still declares stuck-cm, but no longer in the build.
@@ -666,7 +666,7 @@ metadata:
 	if !ok {
 		t.Fatalf("expected a label on the PR; labelCalls=%v", commenterMock.labelCalls)
 	}
-	if got != bridgegithub.OutcomeWarning {
+	if got != forge.OutcomeWarning {
 		t.Errorf("PR whose dropped-from-build file's teardown is stuck: label = %q, want warning", got)
 	}
 }
@@ -697,7 +697,7 @@ status:
 	}
 	commenterMock := &fakeCommenter{
 		prNumber: 90, prHeadSHA: "h1", prBaseSHA: "base-sha",
-		prFiles:   []bridgegithub.PRFile{{Path: "apps/prod/other-cm.yaml", BlobSHA: "other-head", Status: "modified"}},
+		prFiles:   []forge.PRFile{{Path: "apps/prod/other-cm.yaml", ContentRef: "other-head", Status: "modified"}},
 		blobs:     map[string][]byte{"other-head": append(otherCM, []byte("data:\n  note: edited\n")...)},
 		baseFiles: map[string][]byte{"apps/prod/other-cm.yaml": otherCM},
 	}
@@ -757,7 +757,7 @@ status:
 	commenterMock := &fakeCommenter{
 		prNumber:  89,
 		prBaseSHA: "base-sha",
-		prFiles:   []bridgegithub.PRFile{{Path: path, BlobSHA: "cms-head", Status: "modified"}},
+		prFiles:   []forge.PRFile{{Path: path, ContentRef: "cms-head", Status: "modified"}},
 		blobs:     map[string][]byte{"cms-head": []byte(keptCM)},
 		baseFiles: map[string][]byte{path: []byte(keptCM + "---\n" + stuckConfigMapBlob)},
 	}
@@ -774,7 +774,7 @@ status:
 	if err := proc.Process(context.Background(), event, "sha-multidoc"); err != nil {
 		t.Fatalf("Process() error: %v", err)
 	}
-	if got, ok := lastLabel(commenterMock.labelCalls, 89); !ok || got != bridgegithub.OutcomeWarning {
+	if got, ok := lastLabel(commenterMock.labelCalls, 89); !ok || got != forge.OutcomeWarning {
 		t.Errorf("multi-doc partial removal with a stuck teardown: label = %q (set=%v), want warning", got, ok)
 	}
 }
@@ -789,8 +789,8 @@ func TestProcess_DeletionPRNotAttributedWithoutPruneEvent(t *testing.T) {
 	}
 	commenterMock := &fakeCommenter{
 		prNumber: 42,
-		prFiles: []bridgegithub.PRFile{
-			{Path: "apps/batch-jobs/base/nightly-cleanup-cj.yaml", BlobSHA: "cj-blob", Status: "removed"},
+		prFiles: []forge.PRFile{
+			{Path: "apps/batch-jobs/base/nightly-cleanup-cj.yaml", ContentRef: "cj-blob", Status: "removed"},
 		},
 		blobs: map[string][]byte{"cj-blob": []byte(deletedCronJobBlob)},
 	}
@@ -824,7 +824,7 @@ func TestProcess_PruneEventOfOtherRevisionNotAttributed(t *testing.T) {
 		oldSHA = "1111111111111111111111111111111111111111"
 		curSHA = "2222222222222222222222222222222222222222"
 	)
-	run := func(eventRevision string) (bridgegithub.Outcome, bool) {
+	run := func(eventRevision string) (forge.Outcome, bool) {
 		t.Helper()
 		mcpMock := &fakeMCPClient{
 			data: []byte(emptyInventoryKustomization),
@@ -834,8 +834,8 @@ func TestProcess_PruneEventOfOtherRevisionNotAttributed(t *testing.T) {
 		}
 		commenterMock := &fakeCommenter{
 			prNumber: 42,
-			prFiles: []bridgegithub.PRFile{
-				{Path: "apps/batch-jobs/base/nightly-cleanup-cj.yaml", BlobSHA: "cj-blob", Status: "removed"},
+			prFiles: []forge.PRFile{
+				{Path: "apps/batch-jobs/base/nightly-cleanup-cj.yaml", ContentRef: "cj-blob", Status: "removed"},
 			},
 			blobs: map[string][]byte{"cj-blob": []byte(deletedCronJobBlob)},
 		}
@@ -857,7 +857,7 @@ func TestProcess_PruneEventOfOtherRevisionNotAttributed(t *testing.T) {
 	if got, ok := run(oldSHA); ok {
 		t.Errorf("PR attributed by an older revision's prune Event; label=%q", got)
 	}
-	if got, ok := run(curSHA); !ok || got != bridgegithub.OutcomeSuccess {
+	if got, ok := run(curSHA); !ok || got != forge.OutcomeSuccess {
 		t.Errorf("PR not attributed by the analysed revision's prune Event; label=%q (set=%v), want success", got, ok)
 	}
 }
@@ -881,8 +881,8 @@ func TestProcess_AttributesKustomizationRemovalToParent(t *testing.T) {
 	}
 	commenterMock := &fakeCommenter{
 		prNumber: 7,
-		prFiles: []bridgegithub.PRFile{
-			{Path: "apps/legacy-app/legacy-app-ks.yaml", BlobSHA: "ks-blob", Status: "removed"},
+		prFiles: []forge.PRFile{
+			{Path: "apps/legacy-app/legacy-app-ks.yaml", ContentRef: "ks-blob", Status: "removed"},
 		},
 		blobs: map[string][]byte{"ks-blob": []byte(deletedChildKustomizationBlob)},
 	}
@@ -904,7 +904,7 @@ func TestProcess_AttributesKustomizationRemovalToParent(t *testing.T) {
 	if !ok {
 		t.Fatalf("expected the parent to attribute the Kustomization-removal PR; labelCalls=%v", commenterMock.labelCalls)
 	}
-	if got != bridgegithub.OutcomeSuccess {
+	if got != forge.OutcomeSuccess {
 		t.Errorf("Kustomization-removal PR label = %q, want success", got)
 	}
 }
@@ -934,8 +934,8 @@ status:
 	}
 	commenterMock := &fakeCommenter{
 		prNumber: 77,
-		prFiles: []bridgegithub.PRFile{
-			{Path: "apps/legacy-app/legacy-app-ks.yaml", BlobSHA: "ks-blob", Status: "removed"},
+		prFiles: []forge.PRFile{
+			{Path: "apps/legacy-app/legacy-app-ks.yaml", ContentRef: "ks-blob", Status: "removed"},
 		},
 		blobs: map[string][]byte{"ks-blob": []byte(deletedChildKustomizationBlob)},
 	}
@@ -986,8 +986,8 @@ status:
 		prBaseSHA: "", // no base ref → an in-place full removal can't be diffed
 		// A modified file whose head declares NOTHING (commented out) → the
 		// ambiguous case the bridge must not de-scope without a base ref.
-		prFiles: []bridgegithub.PRFile{
-			{Path: "apps/batch-jobs/base/thing.yaml", BlobSHA: "thing-head", Status: "modified"},
+		prFiles: []forge.PRFile{
+			{Path: "apps/batch-jobs/base/thing.yaml", ContentRef: "thing-head", Status: "modified"},
 		},
 		blobs: map[string][]byte{"thing-head": []byte("# apiVersion: v1\n# kind: ConfigMap\n# (commented out)\n")},
 	}
@@ -1043,8 +1043,8 @@ metadata:
 	}
 	commenterMock := &fakeCommenter{
 		prNumber: 99,
-		prFiles: []bridgegithub.PRFile{
-			{Path: "apps/batch-jobs/base/stuck-cm.yaml", BlobSHA: "cm-blob", Status: "removed"},
+		prFiles: []forge.PRFile{
+			{Path: "apps/batch-jobs/base/stuck-cm.yaml", ContentRef: "cm-blob", Status: "removed"},
 		},
 		blobs: map[string][]byte{"cm-blob": []byte(stuckConfigMapBlob)},
 	}
@@ -1065,7 +1065,7 @@ metadata:
 	if !ok {
 		t.Fatalf("expected a label on the stuck-teardown PR; labelCalls=%v", commenterMock.labelCalls)
 	}
-	if got != bridgegithub.OutcomeWarning {
+	if got != forge.OutcomeWarning {
 		t.Errorf("finalizer-stuck teardown label = %q, want warning", got)
 	}
 }
@@ -1092,8 +1092,8 @@ metadata:
 	}
 	commenterMock := &fakeCommenter{
 		prNumber: 101,
-		prFiles: []bridgegithub.PRFile{
-			{Path: "apps/batch-jobs/base/present-cm.yaml", BlobSHA: "cm-blob", Status: "removed"},
+		prFiles: []forge.PRFile{
+			{Path: "apps/batch-jobs/base/present-cm.yaml", ContentRef: "cm-blob", Status: "removed"},
 		},
 		blobs: map[string][]byte{"cm-blob": []byte("apiVersion: v1\nkind: ConfigMap\nmetadata:\n  name: present-cm\n  namespace: batch-jobs\n")},
 	}
@@ -1114,7 +1114,7 @@ metadata:
 	if !ok {
 		t.Fatalf("expected a label on the not-yet-deleted teardown PR; labelCalls=%v", commenterMock.labelCalls)
 	}
-	if got != bridgegithub.OutcomeWarning {
+	if got != forge.OutcomeWarning {
 		t.Errorf("still-Current pruned resource label = %q, want warning", got)
 	}
 	// The synthetic teardown row must NOT render "✅ Current" (which reads as
@@ -1166,9 +1166,9 @@ metadata:
 	}
 	commenterMock := &fakeCommenter{
 		prNumber: 202,
-		prFiles: []bridgegithub.PRFile{
-			{Path: "kept.yaml", BlobSHA: "kept", Status: "modified"},  // present match, scanned first
-			{Path: "stuck.yaml", BlobSHA: "stuck", Status: "removed"}, // pruned + finalizer-stuck
+		prFiles: []forge.PRFile{
+			{Path: "kept.yaml", ContentRef: "kept", Status: "modified"},  // present match, scanned first
+			{Path: "stuck.yaml", ContentRef: "stuck", Status: "removed"}, // pruned + finalizer-stuck
 		},
 		blobs: map[string][]byte{
 			"kept":  []byte("apiVersion: v1\nkind: ConfigMap\nmetadata:\n  name: kept\n  namespace: ns\n"),
@@ -1192,7 +1192,7 @@ metadata:
 	if !ok {
 		t.Fatalf("expected a label on the mixed PR; labelCalls=%v", commenterMock.labelCalls)
 	}
-	if got != bridgegithub.OutcomeWarning {
+	if got != forge.OutcomeWarning {
 		t.Errorf("mixed PR with finalizer-stuck pruned deletion label = %q, want warning", got)
 	}
 }

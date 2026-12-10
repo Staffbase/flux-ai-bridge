@@ -107,6 +107,14 @@ spec:
               exec nginx -g 'daemon off;'
           ports:
             - containerPort: 8080
+          # The container installs nginx at startup, so it listens several
+          # seconds after it starts. Without a probe the pod is Ready (and
+          # `rollout status` returns) before that, and a Flux fetch in that
+          # window fails with "connection refused".
+          readinessProbe:
+            tcpSocket:
+              port: 8080
+            periodSeconds: 2
           volumeMounts:
             - name: serve
               mountPath: /serve

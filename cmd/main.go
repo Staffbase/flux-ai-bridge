@@ -31,7 +31,8 @@ import (
 	bridgeconfig "github.com/staffbase/flux-ai-bridge/internal/config"
 	"github.com/staffbase/flux-ai-bridge/internal/dedupe"
 	"github.com/staffbase/flux-ai-bridge/internal/fetchcache"
-	bridgegithub "github.com/staffbase/flux-ai-bridge/internal/github"
+	"github.com/staffbase/flux-ai-bridge/internal/forge"
+	bridgegithub "github.com/staffbase/flux-ai-bridge/internal/forge/github"
 	"github.com/staffbase/flux-ai-bridge/internal/kustomizations"
 	"github.com/staffbase/flux-ai-bridge/internal/llm"
 	bridgemcp "github.com/staffbase/flux-ai-bridge/internal/mcp"
@@ -130,7 +131,11 @@ func run(logger *slog.Logger) error {
 	}
 	dedupeCache = dedupeCache.WithMaxTTL(cfg.DedupePersistenceMaxTTL)
 	fetchCache := newFetchCache(dedupeCache, keyPrefix+"fetchcache:", cfg.DedupePersistenceMaxTTL, logger)
-	commenter, err := bridgegithub.NewCommenter(authCfg, bridgegithub.Options{
+	driver, err := bridgegithub.New(authCfg)
+	if err != nil {
+		return fmt.Errorf("create github commenter: %w", err)
+	}
+	commenter := forge.NewCommenter(driver, forge.Options{
 		KeepCommentHistory: cfg.GitHubKeepCommentHistory,
 		InstanceID:         cfg.InstanceID,
 		Cache:              fetchCache,
@@ -150,14 +155,11 @@ func run(logger *slog.Logger) error {
 		PRLabelFailure: cfg.PRLabelFailed,
 		PRLabelWarning: cfg.PRLabelWarning,
 	})
-	if err != nil {
-		return fmt.Errorf("create github commenter: %w", err)
-	}
 	// Learn the App's bot login so only comments by this App count as the
 	// bridge's own. A failed lookup doesn't block startup: each comment
 	// operation retries it, and edits or deletes no comment while it fails.
 	identityCtx, identityCancel := context.WithTimeout(context.Background(), 10*time.Second)
-	err = commenter.ResolveAppIdentity(identityCtx)
+	err = commenter.ResolveIdentity(identityCtx)
 	identityCancel()
 	if err != nil {
 		logger.Warn("GitHub App identity lookup failed; retrying on each comment update, which fails until it succeeds",

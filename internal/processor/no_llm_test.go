@@ -24,7 +24,7 @@ import (
 
 	eventv1 "github.com/fluxcd/pkg/apis/event/v1beta1"
 	"github.com/staffbase/flux-ai-bridge/internal/config"
-	bridgegithub "github.com/staffbase/flux-ai-bridge/internal/github"
+	"github.com/staffbase/flux-ai-bridge/internal/forge"
 	"github.com/staffbase/flux-ai-bridge/internal/readiness"
 	corev1 "k8s.io/api/core/v1"
 )
@@ -1650,7 +1650,7 @@ func TestProcess_CommentOnSuccessFalse_SuppressesHealthyComment(t *testing.T) {
 		t.Errorf("LLM must not be called on a suppressed healthy outcome; got %d", analyzerMock.calls)
 	}
 	// Label still reconciled, with the success outcome.
-	if len(commenterMock.labelCalls) != 1 || commenterMock.labelCalls[0].Outcome != bridgegithub.OutcomeSuccess {
+	if len(commenterMock.labelCalls) != 1 || commenterMock.labelCalls[0].Outcome != forge.OutcomeSuccess {
 		t.Errorf("expected a flux-success label reconcile despite the suppressed comment; got %+v", commenterMock.labelCalls)
 	}
 }

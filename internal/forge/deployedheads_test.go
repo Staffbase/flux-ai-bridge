@@ -12,23 +12,22 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-package github_test
+package forge_test
 
 import (
 	"context"
-	"encoding/json"
-	"net/http"
+	"errors"
 	"slices"
-	"strconv"
 	"sync/atomic"
 	"testing"
 	"time"
 
 	"github.com/staffbase/flux-ai-bridge/internal/fetchcache"
-	bridgegithub "github.com/staffbase/flux-ai-bridge/internal/github"
+	"github.com/staffbase/flux-ai-bridge/internal/forge"
+	"github.com/staffbase/flux-ai-bridge/internal/forge/forgetest"
 )
 
-func prNumbers(prs []bridgegithub.PRInfo) []int {
+func prNumbers(prs []forge.PRInfo) []int {
 	var out []int
 	for _, pr := range prs {
 		out = append(out, pr.Number)
@@ -36,14 +35,9 @@ func prNumbers(prs []bridgegithub.PRInfo) []int {
 	return out
 }
 
-// serveCompare answers GET /compare/base...head with the given status and
-// counts the calls.
-func serveCompare(mux *http.ServeMux, base, head, status string, calls *atomic.Int32) {
-	mux.HandleFunc("/api/v3/repos/owner/repo/compare/"+base+"..."+head, func(w http.ResponseWriter, _ *http.Request) {
-		calls.Add(1)
-		w.Header().Set("Content-Type", "application/json")
-		_ = json.NewEncoder(w).Encode(map[string]any{"status": status})
-	})
+// headPR is a PR with the given state and head whose branch contains commits.
+func headPR(number int, state, head string, commits ...string) forgetest.SeedPR {
+	return forgetest.SeedPR{PRInfo: forge.PRInfo{Number: number, State: state, HeadSHA: head}, Commits: commits}
 }
 
 // A dev-branch merge commit brings in the tip of a PR's branch. GitHub also
@@ -53,28 +47,21 @@ func serveCompare(mux *http.ServeMux, base, head, status string, calls *atomic.I
 // compare call.
 func TestFindPRsForCommit_DropsStackedPRs(t *testing.T) {
 	const mergeSHA, parentTip, childTip, grandchildTip = "merge0001", "parent01", "child001", "grand001"
-	mux := http.NewServeMux()
-	mux.HandleFunc("/api/v3/repos/owner/repo/commits/"+mergeSHA+"/pulls", func(w http.ResponseWriter, _ *http.Request) {
-		w.Header().Set("Content-Type", "application/json")
-		_ = json.NewEncoder(w).Encode([]map[string]any{})
+	fake := forgetest.NewFakeDriver(forgetest.Seed{
+		Parents: map[string][]string{
+			mergeSHA: {"dev0000", parentTip},
+			// The stack: child on parent, grandchild on child. Neither of
+			// their heads is part of mergeSHA.
+			childTip:      {parentTip},
+			grandchildTip: {childTip},
+		},
+		PRs: []forgetest.SeedPR{
+			headPR(1, "open", parentTip, parentTip),
+			headPR(2, "open", childTip, parentTip, childTip),
+			headPR(3, "open", grandchildTip, parentTip, childTip, grandchildTip),
+		},
 	})
-	mux.HandleFunc("/api/v3/repos/owner/repo/commits/"+mergeSHA, func(w http.ResponseWriter, _ *http.Request) {
-		w.Header().Set("Content-Type", "application/json")
-		_ = json.NewEncoder(w).Encode(map[string]any{"sha": mergeSHA, "parents": []map[string]any{{"sha": "dev0000"}, {"sha": parentTip}}})
-	})
-	mux.HandleFunc("/api/v3/repos/owner/repo/commits/"+parentTip+"/pulls", func(w http.ResponseWriter, _ *http.Request) {
-		w.Header().Set("Content-Type", "application/json")
-		_ = json.NewEncoder(w).Encode([]map[string]any{
-			{"number": 1, "state": "open", "head": map[string]any{"sha": parentTip}},
-			{"number": 2, "state": "open", "head": map[string]any{"sha": childTip}},
-			{"number": 3, "state": "open", "head": map[string]any{"sha": grandchildTip}},
-		})
-	})
-	serveNonMergeCommit(mux, "dev0000")
-	var compares atomic.Int32
-	serveCompare(mux, childTip, mergeSHA, "behind", &compares)
-	serveCompare(mux, grandchildTip, mergeSHA, "diverged", &compares)
-	c := newCommenter(t, mux)
+	c := newTestCommenter(fake, forge.Options{})
 
 	prs, err := c.FindPRsForCommit(context.Background(), "owner", "repo", mergeSHA)
 	if err != nil {
@@ -83,7 +70,7 @@ func TestFindPRsForCommit_DropsStackedPRs(t *testing.T) {
 	if got := prNumbers(prs); len(got) != 1 || got[0] != 1 {
 		t.Fatalf("PR numbers = %v, want [1]: the stacked PRs #2 and #3 aren't deployed", got)
 	}
-	if n := compares.Load(); n != 2 {
+	if n := fake.Calls("IsAncestor"); n != 2 {
 		t.Errorf("compare calls = %d, want 2 (one per stacked PR, none for the merged head)", n)
 	}
 }
@@ -95,26 +82,34 @@ func TestFindPRsForCommit_KeepsOnlyHeadsInTheRevision(t *testing.T) {
 	for _, tc := range []struct {
 		status string
 		keep   bool
+		// history places head relative to sha. sha's own parent is "older",
+		// so the parent walk doesn't see head and a compare call is needed.
+		history func(f *forgetest.FakeDriver)
 	}{
-		{status: "ahead", keep: true},     // head is an ancestor of the revision
-		{status: "identical", keep: true}, // same commit under another spelling
-		{status: "behind", keep: false},   // a push the revision doesn't have yet
-		{status: "diverged", keep: false}, // a force-push away from the revision
+		{status: "ahead", keep: true, history: func(f *forgetest.FakeDriver) {
+			f.SetParents("older", head) // head is an ancestor of the revision
+		}},
+		{status: "identical", keep: true, history: func(f *forgetest.FakeDriver) {
+			f.SetBranch(head, sha) // same commit under another spelling
+		}},
+		{status: "behind", keep: false, history: func(f *forgetest.FakeDriver) {
+			f.SetParents(head, sha) // a push the revision doesn't have yet
+		}},
+		{status: "diverged", keep: false, history: func(f *forgetest.FakeDriver) {
+			f.SetParents(head, "older") // a force-push away from the revision
+		}},
 	} {
 		t.Run(tc.status, func(t *testing.T) {
-			mux := http.NewServeMux()
-			mux.HandleFunc("/api/v3/repos/owner/repo/commits/"+sha+"/pulls", func(w http.ResponseWriter, _ *http.Request) {
-				w.Header().Set("Content-Type", "application/json")
-				_ = json.NewEncoder(w).Encode([]map[string]any{
-					{"number": 9, "state": "open", "head": map[string]any{"sha": head}},
-					{"number": 10, "state": "closed", "merged_at": "2026-01-01T00:00:00Z", "head": map[string]any{"sha": "merged10"}},
-					{"number": 11, "state": "closed", "head": map[string]any{"sha": "closed11"}},
-				})
+			fake := forgetest.NewFakeDriver(forgetest.Seed{
+				Parents: map[string][]string{sha: {"older"}},
+				PRs: []forgetest.SeedPR{
+					headPR(9, "open", head, sha),
+					{PRInfo: forge.PRInfo{Number: 10, State: "closed", Merged: true, HeadSHA: "merged10"}, Commits: []string{sha}},
+					headPR(11, "closed", "closed11", sha),
+				},
 			})
-			serveNonMergeCommit(mux, sha)
-			var compares atomic.Int32
-			serveCompare(mux, head, sha, tc.status, &compares)
-			c := newCommenter(t, mux)
+			tc.history(fake)
+			c := newTestCommenter(fake, forge.Options{})
 
 			prs, err := c.FindPRsForCommit(context.Background(), "owner", "repo", sha)
 			if err != nil {
@@ -127,7 +122,7 @@ func TestFindPRsForCommit_KeepsOnlyHeadsInTheRevision(t *testing.T) {
 			if got := prNumbers(prs); !slices.Equal(got, want) {
 				t.Fatalf("PR numbers = %v, want %v", got, want)
 			}
-			if n := compares.Load(); n != 1 {
+			if n := fake.Calls("IsAncestor"); n != 1 {
 				t.Errorf("compare calls = %d, want 1 (only the open PR)", n)
 			}
 		})
@@ -141,27 +136,19 @@ func TestFindPRsForCommit_HeadCheckFailureIsRetriedAndAnswerCached(t *testing.T)
 	const sha, head = "deployed1", "prhead09"
 	var broken atomic.Bool
 	broken.Store(true)
-	var compares atomic.Int32
-	newMux := func() *http.ServeMux {
-		mux := http.NewServeMux()
-		mux.HandleFunc("/api/v3/repos/owner/repo/commits/"+sha+"/pulls", func(w http.ResponseWriter, _ *http.Request) {
-			w.Header().Set("Content-Type", "application/json")
-			_ = json.NewEncoder(w).Encode([]map[string]any{{"number": 9, "state": "open", "head": map[string]any{"sha": head}}})
-		})
-		serveNonMergeCommit(mux, sha)
-		mux.HandleFunc("/api/v3/repos/owner/repo/compare/"+head+"..."+sha, func(w http.ResponseWriter, _ *http.Request) {
-			compares.Add(1)
-			if broken.Load() {
-				w.WriteHeader(http.StatusBadGateway)
-				return
-			}
-			w.Header().Set("Content-Type", "application/json")
-			_ = json.NewEncoder(w).Encode(map[string]any{"status": "ahead"})
-		})
-		return mux
-	}
+	// head is an ancestor of sha, but not one the parent walk visits.
+	fake := forgetest.NewFakeDriver(forgetest.Seed{
+		Parents: map[string][]string{sha: {"older"}, "older": {head}},
+		PRs:     []forgetest.SeedPR{headPR(9, "open", head, sha)},
+	})
+	fake.SetHook(func(_ context.Context, call forgetest.Call) error {
+		if call.Method == "IsAncestor" && broken.Load() {
+			return errors.New("502 Bad Gateway")
+		}
+		return nil
+	})
 	cache := fetchcache.NewLRU(64)
-	c := newCommenterWithOptions(t, newMux(), bridgegithub.Options{Cache: cache})
+	c := newTestCommenter(fake, forge.Options{Cache: cache})
 	ctx := context.Background()
 
 	prs, err := c.FindPRsForCommit(ctx, "owner", "repo", sha)
@@ -183,8 +170,8 @@ func TestFindPRsForCommit_HeadCheckFailureIsRetriedAndAnswerCached(t *testing.T)
 
 	// A new resolution of the same revision (the PR lookup cache off) reuses
 	// the cached answer.
-	c2 := newCommenterWithOptions(t, newMux(), bridgegithub.Options{Cache: cache, PRsForCommitTTL: -time.Second})
-	before := compares.Load()
+	c2 := newTestCommenter(fake, forge.Options{Cache: cache, PRsForCommitTTL: -time.Second})
+	before := fake.Calls("IsAncestor")
 	prs, err = c2.FindPRsForCommit(ctx, "owner", "repo", sha)
 	if err != nil {
 		t.Fatalf("FindPRsForCommit with the cached answer: %v", err)
@@ -192,7 +179,7 @@ func TestFindPRsForCommit_HeadCheckFailureIsRetriedAndAnswerCached(t *testing.T)
 	if got := prNumbers(prs); len(got) != 1 || got[0] != 9 {
 		t.Fatalf("PR numbers = %v, want [9]", got)
 	}
-	if n := compares.Load() - before; n != 0 {
+	if n := fake.Calls("IsAncestor") - before; n != 0 {
 		t.Errorf("compare calls = %d, want 0: the answer for an immutable commit pair is cached", n)
 	}
 }
@@ -202,23 +189,19 @@ func TestFindPRsForCommit_HeadCheckFailureIsRetriedAndAnswerCached(t *testing.T)
 // PR that isn't deployed.
 func TestFindPRsForCommit_HeadCheckRateLimitFailsLookup(t *testing.T) {
 	const sha, head = "deployed1", "prhead09"
-	mux := http.NewServeMux()
-	mux.HandleFunc("/api/v3/repos/owner/repo/commits/"+sha+"/pulls", func(w http.ResponseWriter, _ *http.Request) {
-		w.Header().Set("Content-Type", "application/json")
-		_ = json.NewEncoder(w).Encode([]map[string]any{{"number": 9, "state": "open", "head": map[string]any{"sha": head}}})
+	fake := forgetest.NewFakeDriver(forgetest.Seed{
+		Parents: map[string][]string{sha: {"older"}},
+		PRs:     []forgetest.SeedPR{headPR(9, "open", head, sha)},
 	})
-	serveNonMergeCommit(mux, sha)
-	mux.HandleFunc("/api/v3/repos/owner/repo/compare/"+head+"..."+sha, func(w http.ResponseWriter, _ *http.Request) {
-		w.Header().Set("Content-Type", "application/json")
-		w.Header().Set("X-RateLimit-Limit", "5000")
-		w.Header().Set("X-RateLimit-Remaining", "0")
-		w.Header().Set("X-RateLimit-Reset", strconv.FormatInt(time.Now().Add(10*time.Minute).Unix(), 10))
-		w.WriteHeader(http.StatusForbidden)
-		_ = json.NewEncoder(w).Encode(map[string]any{"message": "API rate limit exceeded"})
+	fake.SetHook(func(_ context.Context, call forgetest.Call) error {
+		if call.Method == "IsAncestor" {
+			return &forge.RateLimitError{Reset: time.Now().Add(10 * time.Minute), Err: errors.New("API rate limit exceeded")}
+		}
+		return nil
 	})
-	c := newCommenter(t, mux)
+	c := newTestCommenter(fake, forge.Options{})
 
-	if _, err := c.FindPRsForCommit(context.Background(), "owner", "repo", sha); !bridgegithub.IsRateLimit(err) {
+	if _, err := c.FindPRsForCommit(context.Background(), "owner", "repo", sha); !forge.IsRateLimit(err) {
 		t.Fatalf("FindPRsForCommit with a rate-limited compare: err = %v, want a rate-limit error", err)
 	}
 }
@@ -229,29 +212,23 @@ func TestFindPRsForCommit_HeadCheckRateLimitFailsLookup(t *testing.T) {
 // deployed.
 func TestFindPRsForCommit_KeepsStackedPRMergedThroughItsOwnTip(t *testing.T) {
 	const merge1, merge2, parentTip, childTip, grandchildTip = "merge0001", "merge0002", "parent01", "child001", "grand001"
-	stack := []map[string]any{
-		{"number": 1, "state": "open", "head": map[string]any{"sha": parentTip}},
-		{"number": 2, "state": "open", "head": map[string]any{"sha": childTip}},
-		{"number": 3, "state": "open", "head": map[string]any{"sha": grandchildTip}},
-	}
-	mux := http.NewServeMux()
-	serveJSON := func(path string, body any) {
-		mux.HandleFunc("/api/v3/repos/owner/repo/"+path, func(w http.ResponseWriter, _ *http.Request) {
-			w.Header().Set("Content-Type", "application/json")
-			_ = json.NewEncoder(w).Encode(body)
-		})
-	}
-	serveJSON("commits/"+merge2+"/pulls", []map[string]any{})
-	serveJSON("commits/"+merge2, map[string]any{"sha": merge2, "parents": []map[string]any{{"sha": merge1}, {"sha": childTip}}})
-	serveJSON("commits/"+merge1, map[string]any{"sha": merge1, "parents": []map[string]any{{"sha": "dev0000"}, {"sha": parentTip}}})
-	serveJSON("commits/"+childTip+"/pulls", stack[1:])
-	serveJSON("commits/"+parentTip+"/pulls", stack)
-	serveNonMergeCommit(mux, "dev0000")
-	var compares atomic.Int32
-	serveCompare(mux, grandchildTip, merge2, "behind", &compares)
+	fake := forgetest.NewFakeDriver(forgetest.Seed{
+		Parents: map[string][]string{
+			merge2:        {merge1, childTip},
+			merge1:        {"dev0000", parentTip},
+			childTip:      {parentTip},
+			grandchildTip: {childTip},
+		},
+		// The child tip resolves to PRs #2 and #3, the parent tip to all three.
+		PRs: []forgetest.SeedPR{
+			headPR(1, "open", parentTip, parentTip),
+			headPR(2, "open", childTip, parentTip, childTip),
+			headPR(3, "open", grandchildTip, parentTip, childTip, grandchildTip),
+		},
+	})
 	// The walk's merge-base stop: unknown here, so the walk runs to the
 	// plain commit.
-	c := newCommenter(t, mux)
+	c := newTestCommenter(fake, forge.Options{})
 
 	prs, err := c.FindPRsForCommit(context.Background(), "owner", "repo", merge2)
 	if err != nil {
@@ -262,7 +239,7 @@ func TestFindPRsForCommit_KeepsStackedPRMergedThroughItsOwnTip(t *testing.T) {
 	if !slices.Equal(got, []int{1, 2}) {
 		t.Fatalf("PR numbers = %v, want [1 2]: both merged through their own tips, #3 isn't deployed", got)
 	}
-	if n := compares.Load(); n != 1 {
+	if n := fake.Calls("IsAncestor"); n != 1 {
 		t.Errorf("compare calls = %d, want 1 (only the grandchild)", n)
 	}
 }
@@ -274,24 +251,22 @@ func TestFindPRsForCommit_HeadCheckCancelledLeaderLetsWaiterRetry(t *testing.T) 
 	const sha, head = "deployed1", "prhead09"
 	entered := make(chan struct{})
 	var compares atomic.Int32
-	mux := http.NewServeMux()
-	mux.HandleFunc("/api/v3/repos/owner/repo/commits/"+sha+"/pulls", func(w http.ResponseWriter, _ *http.Request) {
-		w.Header().Set("Content-Type", "application/json")
-		_ = json.NewEncoder(w).Encode([]map[string]any{{"number": 9, "state": "open", "head": map[string]any{"sha": head}}})
+	// head is an ancestor of sha ("ahead"), but not one the parent walk visits.
+	fake := forgetest.NewFakeDriver(forgetest.Seed{
+		Parents: map[string][]string{sha: {"older"}, "older": {head}},
+		PRs:     []forgetest.SeedPR{headPR(9, "open", head, sha)},
 	})
-	serveNonMergeCommit(mux, sha)
-	mux.HandleFunc("/api/v3/repos/owner/repo/compare/"+head+"..."+sha, func(w http.ResponseWriter, r *http.Request) {
-		if compares.Add(1) == 1 {
+	fake.SetHook(func(ctx context.Context, call forgetest.Call) error {
+		if call.Method == "IsAncestor" && compares.Add(1) == 1 {
 			// The leader's compare: parked until the leader is cancelled.
 			close(entered)
-			<-r.Context().Done()
-			return
+			<-ctx.Done()
+			return ctx.Err()
 		}
-		w.Header().Set("Content-Type", "application/json")
-		_ = json.NewEncoder(w).Encode(map[string]any{"status": "ahead"})
+		return nil
 	})
 	gets := &walkGets{Cache: fetchcache.NewLRU(64)}
-	c := newCommenterWithOptions(t, mux, bridgegithub.Options{Cache: gets})
+	c := newTestCommenter(fake, forge.Options{Cache: gets})
 
 	leaderCtx, cancelLeader := context.WithCancel(context.Background())
 	defer cancelLeader()
@@ -303,7 +278,7 @@ func TestFindPRsForCommit_HeadCheckCancelledLeaderLetsWaiterRetry(t *testing.T) 
 	waitClosed(t, entered, "leader never reached the compare call")
 
 	type result struct {
-		prs []bridgegithub.PRInfo
+		prs []forge.PRInfo
 		err error
 	}
 	waiterDone := make(chan result, 1)

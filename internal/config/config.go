@@ -492,7 +492,7 @@ func Load() (*Config, error) {
 	}
 	// GitHub auth is App-only. PAT support was removed; deployments must
 	// configure all three GITHUB_APP_* env vars (consumed directly by
-	// internal/github/commenter.AuthFromEnv).
+	// internal/forge/github.AuthFromEnv).
 	if !githubAppConfigured() {
 		return nil, fmt.Errorf("GitHub App config required: set GITHUB_APP_ID + GITHUB_APP_INSTALLATION_ID + GITHUB_APP_PRIVATE_KEY (or GITHUB_APP_PRIVATE_KEY_FILE)")
 	}
@@ -563,8 +563,8 @@ func intFromEnv(key string, defaultValue int) (int, error) {
 
 // githubAppConfigured returns true when the operator has supplied the
 // three required GitHub App env vars (or the file variant of the private
-// key). The bridge's commenter layer (internal/github/commenter.go)
-// auto-selects App mode when these are present.
+// key). The GitHub driver (internal/forge/github) authenticates as that
+// App.
 func githubAppConfigured() bool {
 	id := strings.TrimSpace(os.Getenv("GITHUB_APP_ID"))
 	inst := strings.TrimSpace(os.Getenv("GITHUB_APP_INSTALLATION_ID"))

@@ -23,6 +23,7 @@ import (
 
 	gh "github.com/google/go-github/v62/github"
 	"github.com/prometheus/client_golang/prometheus/testutil"
+	"github.com/staffbase/flux-ai-bridge/internal/forge"
 	"github.com/staffbase/flux-ai-bridge/internal/metrics"
 )
 
@@ -108,10 +109,11 @@ func TestRecordRateLimit_Classification(t *testing.T) {
 	}
 }
 
-// RateLimitCooldown follows GitHub's own hint (secondary Retry-After, primary
-// reset time) within [1m, 1h], defaults to 10m without one, and is 0 for
-// anything that isn't a rate limit.
-func TestRateLimitCooldown(t *testing.T) {
+// check turns go-github's rate-limit errors into forge.RateLimitError, so
+// forge.RateLimitCooldown follows GitHub's own hint (secondary Retry-After,
+// primary reset time) within [1m, 1h], defaults to 10m without one, and is 0
+// for anything that isn't a rate limit.
+func TestCheck_RateLimitCooldown(t *testing.T) {
 	retry := func(d time.Duration) *time.Duration { return &d }
 	reset := func(d time.Duration) gh.Rate { return gh.Rate{Reset: gh.Timestamp{Time: time.Now().Add(d)}} }
 	tests := []struct {
@@ -130,7 +132,11 @@ func TestRateLimitCooldown(t *testing.T) {
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			if got := RateLimitCooldown(tt.err); got < tt.min || got > tt.max {
+			err := check(nil, tt.err)
+			if forge.IsRateLimit(err) != (tt.max > 0) {
+				t.Errorf("IsRateLimit = %v, want %v", forge.IsRateLimit(err), tt.max > 0)
+			}
+			if got := forge.RateLimitCooldown(err); got < tt.min || got > tt.max {
 				t.Errorf("RateLimitCooldown = %s, want within [%s, %s]", got, tt.min, tt.max)
 			}
 		})

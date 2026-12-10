@@ -24,12 +24,11 @@ import (
 	"time"
 
 	eventv1 "github.com/fluxcd/pkg/apis/event/v1beta1"
-	gh "github.com/google/go-github/v62/github"
 	"gopkg.in/yaml.v3"
 	corev1 "k8s.io/api/core/v1"
 
 	"github.com/staffbase/flux-ai-bridge/internal/config"
-	bridgegithub "github.com/staffbase/flux-ai-bridge/internal/github"
+	"github.com/staffbase/flux-ai-bridge/internal/forge"
 	"github.com/staffbase/flux-ai-bridge/internal/readiness"
 )
 
@@ -122,12 +121,12 @@ metadata:
 
 // Every scenario's PR also deletes the CRD file, which attributes it to the
 // child through inventory membership.
-var selfRemovalCRDFile = bridgegithub.PRFile{Path: "apps/legacy/crds/widgets-crd.yaml", BlobSHA: "crd-blob", Status: "removed"}
+var selfRemovalCRDFile = forge.PRFile{Path: "apps/legacy/crds/widgets-crd.yaml", ContentRef: "crd-blob", Status: "removed"}
 
 func TestProcess_SelfRemoval(t *testing.T) {
-	removedCR := bridgegithub.PRFile{Path: "clusters/base/legacy-crds-ks.yaml", BlobSHA: "ks-blob", Status: "removed"}
+	removedCR := forge.PRFile{Path: "clusters/base/legacy-crds-ks.yaml", ContentRef: "ks-blob", Status: "removed"}
 	for name, tc := range map[string]struct {
-		files     []bridgegithub.PRFile
+		files     []forge.PRFile
 		blobs     map[string]string
 		baseFiles map[string]string
 		child     string // child Kustomization YAML (default selfRemovalChild)
@@ -136,17 +135,17 @@ func TestProcess_SelfRemoval(t *testing.T) {
 		wantRemov bool
 	}{
 		"CR and path deleted": {
-			files:     []bridgegithub.PRFile{removedCR},
+			files:     []forge.PRFile{removedCR},
 			blobs:     map[string]string{"ks-blob": selfRemovalCR},
 			wantRemov: true,
 		},
 		"CR inherits its namespace from the build": {
-			files:     []bridgegithub.PRFile{removedCR},
+			files:     []forge.PRFile{removedCR},
 			blobs:     map[string]string{"ks-blob": selfRemovalCRNoNamespace},
 			wantRemov: true,
 		},
 		"CR edited out of a multi-document file": {
-			files: []bridgegithub.PRFile{{Path: "clusters/base/apps.yaml", BlobSHA: "apps-head", Status: "modified"}},
+			files: []forge.PRFile{{Path: "clusters/base/apps.yaml", ContentRef: "apps-head", Status: "modified"}},
 			blobs: map[string]string{"apps-head": selfRemovalSiblingCR},
 			baseFiles: map[string]string{
 				"clusters/base/apps.yaml": selfRemovalSiblingCR + "---\n" + selfRemovalCR,
@@ -154,7 +153,7 @@ func TestProcess_SelfRemoval(t *testing.T) {
 			wantRemov: true,
 		},
 		"CR edited out of a renamed file": {
-			files: []bridgegithub.PRFile{{Path: "clusters/base/apps-renamed.yaml", PreviousPath: "clusters/base/apps.yaml", BlobSHA: "apps-head", Status: "renamed"}},
+			files: []forge.PRFile{{Path: "clusters/base/apps-renamed.yaml", PreviousPath: "clusters/base/apps.yaml", ContentRef: "apps-head", Status: "renamed"}},
 			blobs: map[string]string{"apps-head": selfRemovalSiblingCR},
 			baseFiles: map[string]string{
 				"clusters/base/apps.yaml": selfRemovalSiblingCR + "---\n" + selfRemovalCR,
@@ -162,20 +161,20 @@ func TestProcess_SelfRemoval(t *testing.T) {
 			wantRemov: true,
 		},
 		"renamed file without its previous path": {
-			files: []bridgegithub.PRFile{removedCR, {Path: "clusters/base/apps-renamed.yaml", BlobSHA: "apps-head", Status: "renamed"}},
+			files: []forge.PRFile{removedCR, {Path: "clusters/base/apps-renamed.yaml", ContentRef: "apps-head", Status: "renamed"}},
 			blobs: map[string]string{"ks-blob": selfRemovalCR, "apps-head": selfRemovalSiblingCR},
 		},
 		"CR moved into a .txt resource under the parent": {
-			files: []bridgegithub.PRFile{
+			files: []forge.PRFile{
 				removedCR,
-				{Path: "clusters/base/resources.txt", BlobSHA: "ks-blob", Status: "added"},
+				{Path: "clusters/base/resources.txt", ContentRef: "ks-blob", Status: "added"},
 			},
 			blobs: map[string]string{"ks-blob": selfRemovalCR},
 		},
 		"CR moved to another namespace the build rewrites": {
-			files: []bridgegithub.PRFile{
+			files: []forge.PRFile{
 				removedCR,
-				{Path: "clusters/base/legacy/ks.yaml", BlobSHA: "ks-default", Status: "added"},
+				{Path: "clusters/base/legacy/ks.yaml", ContentRef: "ks-default", Status: "added"},
 			},
 			blobs: map[string]string{
 				"ks-blob":    selfRemovalCR,
@@ -183,9 +182,9 @@ func TestProcess_SelfRemoval(t *testing.T) {
 			},
 		},
 		"CR re-added under a name the build prefixes": {
-			files: []bridgegithub.PRFile{
+			files: []forge.PRFile{
 				removedCR,
-				{Path: "clusters/base/legacy/ks.yaml", BlobSHA: "ks-crds", Status: "added"},
+				{Path: "clusters/base/legacy/ks.yaml", ContentRef: "ks-crds", Status: "added"},
 			},
 			blobs: map[string]string{
 				"ks-blob": selfRemovalCR,
@@ -193,30 +192,30 @@ func TestProcess_SelfRemoval(t *testing.T) {
 			},
 		},
 		"removed CR in a namespace the parent's targetNamespace rewrites": {
-			files:     []bridgegithub.PRFile{removedCR},
+			files:     []forge.PRFile{removedCR},
 			blobs:     map[string]string{"ks-blob": strings.Replace(selfRemovalCR, "namespace: flux-system", "namespace: default", 1)},
 			parent:    strings.Replace(selfRemovalParent, "prune: true", "prune: true\n  targetNamespace: flux-system", 1),
 			wantRemov: true,
 		},
 		"removed CR in a namespace the parent's kustomization.yaml rewrites": {
-			files:     []bridgegithub.PRFile{removedCR},
+			files:     []forge.PRFile{removedCR},
 			blobs:     map[string]string{"ks-blob": strings.Replace(selfRemovalCR, "namespace: flux-system", "namespace: default", 1)},
 			wantRemov: true,
 		},
 		"removed CR with a templated namespace holding underscores": {
-			files:     []bridgegithub.PRFile{removedCR},
+			files:     []forge.PRFile{removedCR},
 			blobs:     map[string]string{"ks-blob": strings.Replace(selfRemovalCR, "namespace: flux-system", "namespace: ${FLUX_NS_NAME}", 1)},
 			wantRemov: true,
 		},
 		"removed CR the build prefixes": {
-			files:     []bridgegithub.PRFile{removedCR},
+			files:     []forge.PRFile{removedCR},
 			blobs:     map[string]string{"ks-blob": strings.Replace(selfRemovalCR, "name: legacy-crds", "name: crds", 1)},
 			wantRemov: true,
 		},
 		"CR moved under a templated name": {
-			files: []bridgegithub.PRFile{
+			files: []forge.PRFile{
 				removedCR,
-				{Path: "clusters/base/legacy/ks.yaml", BlobSHA: "ks-tmpl", Status: "added"},
+				{Path: "clusters/base/legacy/ks.yaml", ContentRef: "ks-tmpl", Status: "added"},
 			},
 			blobs: map[string]string{
 				"ks-blob": selfRemovalCR,
@@ -224,42 +223,42 @@ func TestProcess_SelfRemoval(t *testing.T) {
 			},
 		},
 		"removed CR under a templated name": {
-			files:     []bridgegithub.PRFile{removedCR},
+			files:     []forge.PRFile{removedCR},
 			blobs:     map[string]string{"ks-blob": strings.Replace(selfRemovalCR, "name: legacy-crds", "name: ${CHILD_NAME}", 1)},
 			wantRemov: true,
 		},
 		"parent builds from the source root": {
-			files:     []bridgegithub.PRFile{{Path: "legacy-crds-ks.yaml", BlobSHA: "ks-blob", Status: "removed"}},
+			files:     []forge.PRFile{{Path: "legacy-crds-ks.yaml", ContentRef: "ks-blob", Status: "removed"}},
 			blobs:     map[string]string{"ks-blob": selfRemovalCR},
 			parent:    strings.Replace(selfRemovalParent, "  path: ./clusters/base\n", "", 1),
 			wantRemov: true,
 		},
 		"last child removed leaves a Ready parent's inventory empty": {
-			files:     []bridgegithub.PRFile{removedCR},
+			files:     []forge.PRFile{removedCR},
 			blobs:     map[string]string{"ks-blob": selfRemovalCR},
 			parent:    strings.Replace(selfRemovalParent, "  inventory:\n    entries:\n      - id: \"flux-system_other-app_kustomize.toolkit.fluxcd.io_Kustomization\"\n", "  inventory:\n    entries: []\n", 1),
 			wantRemov: true,
 		},
 		"empty inventory from a parent that isn't Ready": {
-			files: []bridgegithub.PRFile{removedCR},
+			files: []forge.PRFile{removedCR},
 			blobs: map[string]string{"ks-blob": selfRemovalCR},
 			parent: strings.Replace(strings.Replace(selfRemovalParent, "  inventory:\n    entries:\n      - id: \"flux-system_other-app_kustomize.toolkit.fluxcd.io_Kustomization\"\n", "  inventory:\n    entries: []\n", 1),
 				"status: \"True\"\n      reason: ReconciliationSucceeded", "status: \"Unknown\"\n      reason: Progressing", 1),
 		},
 		"child isn't being deleted": {
-			files: []bridgegithub.PRFile{removedCR},
+			files: []forge.PRFile{removedCR},
 			blobs: map[string]string{"ks-blob": selfRemovalCR},
 			child: strings.Replace(selfRemovalChild, "  deletionTimestamp: \"2026-10-27T08:02:45Z\"\n", "", 1),
 		},
 		"parent still lists the child": {
-			files:  []bridgegithub.PRFile{removedCR},
+			files:  []forge.PRFile{removedCR},
 			blobs:  map[string]string{"ks-blob": selfRemovalCR},
 			parent: selfRemovalParent + selfRemovalChildEntry,
 		},
 		"CR moved to another file": {
-			files: []bridgegithub.PRFile{
+			files: []forge.PRFile{
 				removedCR,
-				{Path: "clusters/base/legacy/ks.yaml", BlobSHA: "ks-blob", Status: "added"},
+				{Path: "clusters/base/legacy/ks.yaml", ContentRef: "ks-blob", Status: "added"},
 			},
 			blobs: map[string]string{"ks-blob": selfRemovalCR},
 		},
@@ -267,13 +266,13 @@ func TestProcess_SelfRemoval(t *testing.T) {
 			files: nil,
 		},
 		"CR deleted from another parent's overlay": {
-			files: []bridgegithub.PRFile{{Path: "clusters/other/legacy-crds-ks.yaml", BlobSHA: "ks-blob", Status: "removed"}},
+			files: []forge.PRFile{{Path: "clusters/other/legacy-crds-ks.yaml", ContentRef: "ks-blob", Status: "removed"}},
 			blobs: map[string]string{"ks-blob": selfRemovalCR},
 		},
 		"CR moved into a List": {
-			files: []bridgegithub.PRFile{
+			files: []forge.PRFile{
 				removedCR,
-				{Path: "clusters/base/list.yaml", BlobSHA: "list-blob", Status: "added"},
+				{Path: "clusters/base/list.yaml", ContentRef: "list-blob", Status: "added"},
 			},
 			blobs: map[string]string{
 				"ks-blob":   selfRemovalCR,
@@ -281,62 +280,62 @@ func TestProcess_SelfRemoval(t *testing.T) {
 			},
 		},
 		"a head file doesn't parse": {
-			files: []bridgegithub.PRFile{
+			files: []forge.PRFile{
 				removedCR,
-				{Path: "clusters/base/broken.yaml", BlobSHA: "broken-blob", Status: "added"},
+				{Path: "clusters/base/broken.yaml", ContentRef: "broken-blob", Status: "added"},
 			},
 			blobs: map[string]string{"ks-blob": selfRemovalCR, "broken-blob": "kind: [unclosed\n"},
 		},
 		"no Flux parent": {
-			files: []bridgegithub.PRFile{removedCR},
+			files: []forge.PRFile{removedCR},
 			blobs: map[string]string{"ks-blob": selfRemovalCR},
 			child: strings.Replace(selfRemovalChild, "kustomize.toolkit.fluxcd.io/name: cluster-base", "app.kubernetes.io/name: legacy", 1),
 		},
 		"child opts out of pruning": {
-			files: []bridgegithub.PRFile{removedCR},
+			files: []forge.PRFile{removedCR},
 			blobs: map[string]string{"ks-blob": selfRemovalCR},
 			child: strings.Replace(selfRemovalChild, "  labels:\n", "  annotations:\n    kustomize.toolkit.fluxcd.io/prune: disabled\n  labels:\n", 1),
 		},
 		"child excluded by a reconcile-disabled label": {
-			files: []bridgegithub.PRFile{removedCR},
+			files: []forge.PRFile{removedCR},
 			blobs: map[string]string{"ks-blob": selfRemovalCR},
 			child: strings.Replace(selfRemovalChild, "  labels:\n", "  labels:\n    kustomize.toolkit.fluxcd.io/reconcile: Disabled\n", 1),
 		},
 		"parent builds from another repository despite GITHUB_REPO": {
-			files:  []bridgegithub.PRFile{removedCR},
+			files:  []forge.PRFile{removedCR},
 			blobs:  map[string]string{"ks-blob": selfRemovalCR},
 			parent: strings.Replace(selfRemovalParent, "name: cluster-base\nstatus", "name: elsewhere\nstatus", 1),
 			repo:   "owner/repo",
 		},
 		"removal with GITHUB_REPO set": {
-			files:     []bridgegithub.PRFile{removedCR},
+			files:     []forge.PRFile{removedCR},
 			blobs:     map[string]string{"ks-blob": selfRemovalCR},
 			repo:      "owner/repo",
 			wantRemov: true,
 		},
 		"parent doesn't prune": {
-			files:  []bridgegithub.PRFile{removedCR},
+			files:  []forge.PRFile{removedCR},
 			blobs:  map[string]string{"ks-blob": selfRemovalCR},
 			parent: strings.Replace(selfRemovalParent, "prune: true", "prune: false", 1),
 		},
 		"parent is suspended": {
-			files:  []bridgegithub.PRFile{removedCR},
+			files:  []forge.PRFile{removedCR},
 			blobs:  map[string]string{"ks-blob": selfRemovalCR},
 			parent: strings.Replace(selfRemovalParent, "prune: true", "prune: true\n  suspend: true", 1),
 		},
 		"parent builds from another repository": {
-			files:  []bridgegithub.PRFile{removedCR},
+			files:  []forge.PRFile{removedCR},
 			blobs:  map[string]string{"ks-blob": selfRemovalCR},
 			parent: strings.Replace(selfRemovalParent, "name: cluster-base\nstatus", "name: elsewhere\nstatus", 1),
 		},
 		"parent fails at an older revision": {
-			files: []bridgegithub.PRFile{removedCR},
+			files: []forge.PRFile{removedCR},
 			blobs: map[string]string{"ks-blob": selfRemovalCR},
 			parent: strings.Replace(strings.Replace(strings.Replace(selfRemovalParent, `status: "True"`, `status: "False"`, 1),
 				"reason: ReconciliationSucceeded", "reason: BuildFailed", 1), "sha1:sha-teardown", "sha1:sha-older", 1),
 		},
 		"parent fails at this revision": {
-			files: []bridgegithub.PRFile{removedCR},
+			files: []forge.PRFile{removedCR},
 			blobs: map[string]string{"ks-blob": selfRemovalCR},
 			parent: strings.Replace(strings.Replace(selfRemovalParent, `status: "True"`, `status: "False"`, 1),
 				"reason: ReconciliationSucceeded", "reason: BuildFailed", 1),
@@ -354,7 +353,7 @@ func TestProcess_SelfRemoval(t *testing.T) {
 			commenter := &fakeCommenter{
 				prNumber:  42,
 				prBaseSHA: "base-sha",
-				prFiles:   append([]bridgegithub.PRFile{selfRemovalCRDFile}, tc.files...),
+				prFiles:   append([]forge.PRFile{selfRemovalCRDFile}, tc.files...),
 				blobs:     blobs,
 				baseFiles: baseFiles,
 			}
@@ -393,7 +392,7 @@ func TestProcess_SelfRemoval(t *testing.T) {
 				if strings.Contains(body, "is being removed by this PR") {
 					t.Errorf("reported as a removal:\n%s", body)
 				}
-				if !labelled || label != bridgegithub.OutcomeFailure {
+				if !labelled || label != forge.OutcomeFailure {
 					t.Errorf("label = %q (set=%v), want failure", label, labelled)
 				}
 				return
@@ -409,7 +408,7 @@ func TestProcess_SelfRemoval(t *testing.T) {
 			if analyzer.calls != 0 {
 				t.Errorf("LLM called %d times for an expected teardown, want 0", analyzer.calls)
 			}
-			if !labelled || label != bridgegithub.OutcomeSuccess {
+			if !labelled || label != forge.OutcomeSuccess {
 				t.Errorf("label = %q (set=%v), want success", label, labelled)
 			}
 		})
@@ -454,15 +453,15 @@ func TestProcess_SelfRemoval_RateLimitCoolsDownMark(t *testing.T) {
 	retryAfter := 3 * time.Minute
 	commenter := &fakeCommenter{
 		prNumber: 42, prHeadSHA: "prhead111", prBaseSHA: "base-sha",
-		prFiles: []bridgegithub.PRFile{
+		prFiles: []forge.PRFile{
 			selfRemovalCRDFile,
-			{Path: "clusters/base/apps.yaml", BlobSHA: "apps-head", Status: "modified"},
+			{Path: "clusters/base/apps.yaml", ContentRef: "apps-head", Status: "modified"},
 		},
 		blobs: map[string][]byte{
 			"crd-blob":  []byte(selfRemovalCRD),
 			"apps-head": []byte(selfRemovalSiblingCR),
 		},
-		baseFilesErr: &gh.AbuseRateLimitError{Message: "secondary rate limit", RetryAfter: &retryAfter},
+		baseFilesErr: &forge.RateLimitError{RetryAfter: retryAfter, Err: errors.New("secondary rate limit")},
 	}
 	mcp := &fakeMCPClient{
 		data:                 []byte(selfRemovalChild),
@@ -487,9 +486,9 @@ func TestProcess_SelfRemoval_RateLimitCoolsDownMark(t *testing.T) {
 // GitHub lists at most prFilesCap files per PR; a listing that long may hide
 // the file that still declares the CR, so it keeps the normal report.
 func TestPRRemovesSelf_CappedListingIsUnsure(t *testing.T) {
-	files := []bridgegithub.PRFile{{Path: "clusters/base/legacy-crds-ks.yaml", BlobSHA: "ks-blob", Status: "removed"}}
+	files := []forge.PRFile{{Path: "clusters/base/legacy-crds-ks.yaml", ContentRef: "ks-blob", Status: "removed"}}
 	for len(files) < prFilesCap {
-		files = append(files, bridgegithub.PRFile{Path: "docs/note.md", Status: "modified"})
+		files = append(files, forge.PRFile{Path: "docs/note.md", Status: "modified"})
 	}
 	commenter := &fakeCommenter{
 		prNumber: 42, prFiles: files,
@@ -507,13 +506,13 @@ func TestPRRemovesSelf_CappedListingIsUnsure(t *testing.T) {
 	}
 	event := eventv1.Event{InvolvedObject: corev1.ObjectReference{Kind: "Kustomization", Name: "legacy-crds", Namespace: "flux-system"}}
 	_, expected, err := proc.selfRemovalExpected(context.Background(), "owner", "repo", event, kspec,
-		[]bridgegithub.PRInfo{{Number: 42}})
+		[]forge.PRInfo{{Number: 42}})
 	if err != nil || expected[42] {
 		t.Errorf("selfRemovalExpected on a capped listing = %v (err %v), want PR 42 not verified", expected, err)
 	}
 	commenter.prFiles = files[:1]
 	if _, expected, _ := proc.selfRemovalExpected(context.Background(), "owner", "repo", event, kspec,
-		[]bridgegithub.PRInfo{{Number: 42}}); !expected[42] {
+		[]forge.PRInfo{{Number: 42}}); !expected[42] {
 		t.Error("control: the same removal below the cap should be expected")
 	}
 }
@@ -563,9 +562,9 @@ func TestBuildSelfRemovalBody_ResourceWording(t *testing.T) {
 func TestProcess_SelfRemoval_WaitsForParentToDropChild(t *testing.T) {
 	commenter := &fakeCommenter{
 		prNumber: 42,
-		prFiles: []bridgegithub.PRFile{
+		prFiles: []forge.PRFile{
 			selfRemovalCRDFile,
-			{Path: "clusters/base/legacy-crds-ks.yaml", BlobSHA: "ks-blob", Status: "removed"},
+			{Path: "clusters/base/legacy-crds-ks.yaml", ContentRef: "ks-blob", Status: "removed"},
 		},
 		blobs: map[string][]byte{"crd-blob": []byte(selfRemovalCRD), "ks-blob": []byte(selfRemovalCR)},
 	}
@@ -653,7 +652,7 @@ func TestProcess_SelfRemoval_ParentSwitchedBuildDuringCheck(t *testing.T) {
 	commenter := &fakeCommenter{
 		prNumber:  42,
 		prBaseSHA: "base-sha",
-		prFiles:   []bridgegithub.PRFile{selfRemovalCRDFile, {Path: "clusters/base/legacy-crds-ks.yaml", BlobSHA: "ks-blob", Status: "removed"}},
+		prFiles:   []forge.PRFile{selfRemovalCRDFile, {Path: "clusters/base/legacy-crds-ks.yaml", ContentRef: "ks-blob", Status: "removed"}},
 		blobs:     map[string][]byte{"crd-blob": []byte(selfRemovalCRD), "ks-blob": []byte(selfRemovalCR)},
 	}
 	mcp := &fakeMCPClient{
@@ -763,50 +762,50 @@ func TestProcess_SelfRemoval_InPlaceOnlyRemoval(t *testing.T) {
 			strings.Replace(selfRemovalCR, "name: legacy-crds", "name: crds", 1)),
 	}
 	for name, tc := range map[string]struct {
-		file    bridgegithub.PRFile
+		file    forge.PRFile
 		scope   ScopeResolver
 		parent  string // default selfRemovalParent
 		noBase  bool   // PR without a base SHA
 		removed bool
 	}{
 		"removed file without a PR base SHA": {
-			file:    bridgegithub.PRFile{Path: "clusters/base/crds-ks.yaml", BlobSHA: "crds-blob", Status: "removed"},
+			file:    forge.PRFile{Path: "clusters/base/crds-ks.yaml", ContentRef: "crds-blob", Status: "removed"},
 			scope:   fakeScope{err: errors.New("kustomization path not found")},
 			noBase:  true,
 			removed: true,
 		},
 		"removed file with a name the parent build prefixes": {
-			file:    bridgegithub.PRFile{Path: "clusters/base/crds-ks.yaml", BlobSHA: "crds-blob", Status: "removed"},
+			file:    forge.PRFile{Path: "clusters/base/crds-ks.yaml", ContentRef: "crds-blob", Status: "removed"},
 			scope:   fakeScope{err: errors.New("kustomization path not found")},
 			removed: true,
 		},
 		"name the parent build prefixes": {
-			file:    bridgegithub.PRFile{Path: "clusters/base/prefixed.yaml", BlobSHA: "apps-head", Status: "modified"},
+			file:    forge.PRFile{Path: "clusters/base/prefixed.yaml", ContentRef: "apps-head", Status: "modified"},
 			scope:   fakeScope{err: errors.New("kustomization path not found")},
 			removed: true,
 		},
 		"parent from another repository": {
-			file:   bridgegithub.PRFile{Path: "clusters/base/apps.yaml", BlobSHA: "apps-head", Status: "modified"},
+			file:   forge.PRFile{Path: "clusters/base/apps.yaml", ContentRef: "apps-head", Status: "modified"},
 			scope:  fakeScope{err: errors.New("kustomization path not found")},
 			parent: strings.Replace(selfRemovalParent, "name: cluster-base\nstatus", "name: elsewhere\nstatus", 1),
 		},
 		"scope unavailable": {
-			file:    bridgegithub.PRFile{Path: "clusters/base/apps.yaml", BlobSHA: "apps-head", Status: "modified"},
+			file:    forge.PRFile{Path: "clusters/base/apps.yaml", ContentRef: "apps-head", Status: "modified"},
 			scope:   fakeScope{err: errors.New("kustomization path not found")},
 			removed: true,
 		},
 		"scope resolves without the parent file": {
-			file:    bridgegithub.PRFile{Path: "clusters/base/apps.yaml", BlobSHA: "apps-head", Status: "modified"},
+			file:    forge.PRFile{Path: "clusters/base/apps.yaml", ContentRef: "apps-head", Status: "modified"},
 			scope:   fakeScope{files: map[string]struct{}{"apps/legacy/crds/kustomization.yaml": {}}},
 			removed: true,
 		},
 		"renamed file": {
-			file:    bridgegithub.PRFile{Path: "clusters/base/apps-renamed.yaml", PreviousPath: "clusters/base/apps.yaml", BlobSHA: "apps-head", Status: "renamed"},
+			file:    forge.PRFile{Path: "clusters/base/apps-renamed.yaml", PreviousPath: "clusters/base/apps.yaml", ContentRef: "apps-head", Status: "renamed"},
 			scope:   fakeScope{err: errors.New("kustomization path not found")},
 			removed: true,
 		},
 		"sibling overlay": {
-			file:  bridgegithub.PRFile{Path: "clusters/other/apps.yaml", BlobSHA: "apps-head", Status: "modified"},
+			file:  forge.PRFile{Path: "clusters/other/apps.yaml", ContentRef: "apps-head", Status: "modified"},
 			scope: fakeScope{err: errors.New("kustomization path not found")},
 		},
 	} {
@@ -817,7 +816,7 @@ func TestProcess_SelfRemoval_InPlaceOnlyRemoval(t *testing.T) {
 			}
 			commenter := &fakeCommenter{
 				prNumber: 42, prBaseSHA: baseSHA,
-				prFiles: []bridgegithub.PRFile{tc.file},
+				prFiles: []forge.PRFile{tc.file},
 				blobs: map[string][]byte{
 					"apps-head": []byte(selfRemovalSiblingCR),
 					"crds-blob": []byte(strings.Replace(selfRemovalCR, "name: legacy-crds", "name: crds", 1)),
@@ -870,7 +869,7 @@ func testLaterFinalizerFailureReplacesSuccess(t *testing.T, failedOnly bool) {
 	cache, mr := newRedisDedupe(t)
 	commenter := &fakeCommenter{
 		prNumber: 42, prHeadSHA: "prhead111", prBaseSHA: "base-sha",
-		prFiles:   []bridgegithub.PRFile{{Path: "clusters/base/apps.yaml", BlobSHA: "apps-head", Status: "modified"}},
+		prFiles:   []forge.PRFile{{Path: "clusters/base/apps.yaml", ContentRef: "apps-head", Status: "modified"}},
 		blobs:     map[string][]byte{"apps-head": []byte(selfRemovalSiblingCR)},
 		baseFiles: map[string][]byte{"clusters/base/apps.yaml": []byte(selfRemovalSiblingCR + "---\n" + selfRemovalCR)},
 	}
@@ -894,7 +893,7 @@ func testLaterFinalizerFailureReplacesSuccess(t *testing.T, failedOnly bool) {
 	if err := proc.Process(context.Background(), event, "sha-teardown"); err != nil {
 		t.Fatalf("first Process() error: %v", err)
 	}
-	if label, _ := lastLabel(commenter.labelCalls, 42); !strings.Contains(commenter.prCommentBody, "is being removed by this PR") || label != bridgegithub.OutcomeSuccess {
+	if label, _ := lastLabel(commenter.labelCalls, 42); !strings.Contains(commenter.prCommentBody, "is being removed by this PR") || label != forge.OutcomeSuccess {
 		t.Fatalf("first event: label=%q comment:\n%s", label, commenter.prCommentBody)
 	}
 
@@ -906,7 +905,7 @@ func testLaterFinalizerFailureReplacesSuccess(t *testing.T, failedOnly bool) {
 	if strings.Contains(commenter.prCommentBody, "is being removed by this PR") {
 		t.Errorf("the finalizer failure didn't replace the removal report:\n%s", commenter.prCommentBody)
 	}
-	if label, _ := lastLabel(commenter.labelCalls, 42); label != bridgegithub.OutcomeFailure {
+	if label, _ := lastLabel(commenter.labelCalls, 42); label != forge.OutcomeFailure {
 		t.Errorf("label after the finalizer failure = %q, want failure", label)
 	}
 }
@@ -916,12 +915,12 @@ func testLaterFinalizerFailureReplacesSuccess(t *testing.T, failedOnly bool) {
 // deleting PR gets the removal report and the other the normal one.
 func TestProcess_SelfRemoval_BatchSplitsVerdicts(t *testing.T) {
 	commenter := &fakeCommenter{
-		prs: []bridgegithub.PRInfo{
+		prs: []forge.PRInfo{
 			{Number: 42, HeadSHA: "head42", State: "open"},
 			{Number: 43, HeadSHA: "head43", State: "open"},
 		},
-		filesByPR: map[int][]bridgegithub.PRFile{
-			42: {selfRemovalCRDFile, {Path: "clusters/base/legacy-crds-ks.yaml", BlobSHA: "ks-blob", Status: "removed"}},
+		filesByPR: map[int][]forge.PRFile{
+			42: {selfRemovalCRDFile, {Path: "clusters/base/legacy-crds-ks.yaml", ContentRef: "ks-blob", Status: "removed"}},
 			43: {selfRemovalCRDFile},
 		},
 		blobs: map[string][]byte{"crd-blob": []byte(selfRemovalCRD), "ks-blob": []byte(selfRemovalCR)},
@@ -963,9 +962,9 @@ func TestProcess_SelfRemoval_RetiresScopeFromLabelRoster(t *testing.T) {
 	cache, _ := newRedisDedupe(t)
 	commenter := &fakeCommenter{
 		prNumber: 42, prHeadSHA: "h1",
-		prFiles: []bridgegithub.PRFile{
+		prFiles: []forge.PRFile{
 			selfRemovalCRDFile,
-			{Path: "clusters/base/legacy-crds-ks.yaml", BlobSHA: "ks-blob", Status: "removed"},
+			{Path: "clusters/base/legacy-crds-ks.yaml", ContentRef: "ks-blob", Status: "removed"},
 		},
 		blobs: map[string][]byte{"crd-blob": []byte(selfRemovalCRD), "ks-blob": []byte(selfRemovalCR)},
 	}
@@ -981,7 +980,7 @@ func TestProcess_SelfRemoval_RetiresScopeFromLabelRoster(t *testing.T) {
 	proc := New(cfg, mcp, readiness.NewChecker(mcp), nil, commenter, nil, cache, slog.Default())
 	ctx := context.Background()
 	// A sibling Kustomization of the same PR fails on head h1.
-	_ = proc.reconcileLabels(ctx, "owner", "repo", "flux-system/other", bridgegithub.PRInfo{Number: 42, HeadSHA: "h1"}, bridgegithub.OutcomeFailure)
+	_ = proc.reconcileLabels(ctx, "owner", "repo", "flux-system/other", forge.PRInfo{Number: 42, HeadSHA: "h1"}, forge.OutcomeFailure)
 	event := eventv1.Event{
 		InvolvedObject: corev1.ObjectReference{Kind: "Kustomization", Name: "legacy-crds", Namespace: "flux-system"},
 		Severity:       eventv1.EventSeverityError,
@@ -995,8 +994,8 @@ func TestProcess_SelfRemoval_RetiresScopeFromLabelRoster(t *testing.T) {
 	}
 	// A new head fixes the sibling; the removed child never reports again.
 	_ = cache.SetPRHeadEpoch("owner", "repo", 42, "h2", "", 0) // the new head's visit
-	_ = proc.reconcileLabels(ctx, "owner", "repo", "flux-system/other", bridgegithub.PRInfo{Number: 42, HeadSHA: "h2"}, bridgegithub.OutcomeSuccess)
-	if label, _ := lastLabel(commenter.labelCalls, 42); label != bridgegithub.OutcomeSuccess {
+	_ = proc.reconcileLabels(ctx, "owner", "repo", "flux-system/other", forge.PRInfo{Number: 42, HeadSHA: "h2"}, forge.OutcomeSuccess)
+	if label, _ := lastLabel(commenter.labelCalls, 42); label != forge.OutcomeSuccess {
 		t.Errorf("label on the new head = %q, want success (the removed child mustn't hold it)", label)
 	}
 }

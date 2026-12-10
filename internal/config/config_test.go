@@ -25,7 +25,7 @@ import (
 )
 
 // fakeAppPEM is a syntactically-shaped placeholder. config.Load doesn't
-// parse the key — that happens in internal/github/commenter.NewCommenter
+// parse the key — that happens in internal/forge/github.New
 // — so any non-empty value is fine for verifying validation logic here.
 const fakeAppPEM = "-----BEGIN PRIVATE KEY-----\nfake\n-----END PRIVATE KEY-----"
 
