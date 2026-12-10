@@ -821,9 +821,9 @@ e2e-update: ## Rebuild the bridge image and rollout-restart it in the e2e cluste
 	@# What this does, and why each step is needed:
 	@#   1. Build the image. Tag stays $(E2E_IMAGE); only digest changes.
 	@#   2. kind load the new image into the node's containerd store.
-	@#   3. Restart the git-server pod. Its init container re-tars the
-	@#      bind-mounted repo into a fresh git history, so any chart edits
-	@#      become visible to Flux source-controller.
+	@#   3. Re-apply the git-server manifest and restart the pod. Its init
+	@#      container re-tars the bind-mounted repo into a fresh git history,
+	@#      so any chart edits become visible to Flux source-controller.
 	@#   4. Annotate GitRepository, HelmChart and HelmRelease with a reconcile
 	@#      timestamp, one after the other, and wait until each has handled
 	@#      it, so the release runs the new chart before step 5 restarts it
@@ -841,6 +841,7 @@ e2e-update: ## Rebuild the bridge image and rollout-restart it in the e2e cluste
 	docker build -t $(E2E_IMAGE) $(REPO_ROOT)
 	kind load docker-image $(E2E_IMAGE) --name $(CLUSTER_NAME)
 	@echo "==> Re-snapshotting chart via git-server pod restart"
+	kubectl --context $(CONTEXT) apply -f $(MANIFESTS)/00-git-server.yaml
 	kubectl --context $(CONTEXT) -n git-server rollout restart deployment/git-server
 	kubectl --context $(CONTEXT) -n git-server rollout status deployment/git-server --timeout=2m
 	@# Re-apply (idempotent) the Bitnami Valkey chart when persistence is on.
