@@ -10,7 +10,7 @@ This page documents what is cached, why, how, and how to tune it.
 
 ## Cache surfaces
 
-The bridge has **eight distinct caches**, each tuned for a different mutability profile (a ninth, `pr-outcome:`, is a tiny per-head transition label cache covered under SetPRLabels — head-scoped so a new commit always re-asserts the labels; next to it, `pr-outcome:<owner>/<repo>/<pr>:lock` is the [PR label lock](#pr-label-lock-cross-replica), not a cache, and `last-comment:…:lock` is the [comment lock](#last-comment-id-load-bearing-for-active-active)).
+The bridge keeps the caches in the table below, each tuned for a different mutability profile (one more, `pr-outcome:`, is a tiny per-head transition label cache covered under SetPRLabels — head-scoped so a new commit always re-asserts the labels; next to it, `pr-outcome:<owner>/<repo>/<pr>:lock` is the [PR label lock](#pr-label-lock-cross-replica), not a cache, and `last-comment:…:lock` is the [comment lock](#last-comment-id-load-bearing-for-active-active)).
 
 | Cache | Key | TTL | Backend(s) | Saves |
 |---|---|---|---|---|
@@ -20,6 +20,7 @@ The bridge has **eight distinct caches**, each tuned for a different mutability 
 | **Base-file resource IDs** | `basefileids2:<owner>/<repo>/<base-ref>/<path>` | none (Redis: 30d backstop) | in-memory LRU or Redis | One `GET /contents/{path}?ref=<base>` + parse per modified file, to diff an in-place removal (a resource edited out of a still-present file) against the PR base. Immutable per base commit. |
 | **Commit metadata** | `commit:<owner>/<repo>/<sha>` | 1h default (`COMMIT_TTL`) | in-memory LRU or Redis | One `GET /commits/{sha}` per ancestor when walking merge parents. **The autodev win.** |
 | **Walk stop (merge base)** | `merge-base:<owner>/<repo>/<sha>` | 1h default (`COMMIT_TTL`) | in-memory LRU or Redis | One `GET /compare/{default}...{sha}` per walked source SHA, to stop the parent walk where the default branch's history starts. Only looked up once a walk reaches a second merge commit. |
+| **Deployed-head check** | `head-in-rev:<owner>/<repo>/<head>/<sha>` | 1h default (`COMMIT_TTL`) | in-memory LRU or Redis | One `GET /compare/{head}...{sha}` per open PR whose head isn't the revision or a commit the walk visited (a stacked PR, a push not deployed yet), to drop PRs whose changes aren't deployed. Both commits are immutable. |
 | **Default branch** | `default-branch:<owner>/<repo>` | 1h default (`COMMIT_TTL`) | in-memory LRU or Redis | One `GET /repos/{owner}/{repo}` for the merge-base lookup. |
 | **PR resolution (walk result)** | `prs-walk:<owner>/<repo>/<sha>` | 5m default (`PRS_FOR_COMMIT_TTL`) | in-memory LRU or Redis | The **whole** direct-lookup + merge-parent-walk result for a source SHA. A hit skips the entire traversal — collapses every Kustomization/re-fire at the same dev revision into one resolution. Its TTL is what remains of `PRS_FOR_COMMIT_TTL` for the oldest per-commit lookup it reused, so PR state is never served older than the TTL. |
 | **PRs for commit** | `prs-for-commit2:<owner>/<repo>/<sha>` | 5m default (`PRS_FOR_COMMIT_TTL`) | in-memory LRU or Redis | One `GET /commits/{sha}/pulls` per ancestor during the parent walk (the per-commit layer under `prs-walk`). |
@@ -131,7 +132,7 @@ Both backends implement the same `fetchcache.Cache` interface — `Get` returns 
 
 - **Per-replica.** Each bridge pod has its own copy.
 - **Lost on restart.** First event after restart pays the full fetch cost for any SHA that was cached before the restart.
-- **Capacity bound**: configurable via `FETCH_CACHE_CAPACITY` env var (default 4096 entries, shared across all fetch-cache kinds — prs-walk/prs-for-commit/commit/merge-base/default-branch/pr-files/blobrefs/basefileids/last-comment/pr-outcome).
+- **Capacity bound**: configurable via `FETCH_CACHE_CAPACITY` env var (default 4096 entries, shared across all fetch-cache kinds — prs-walk/prs-for-commit/commit/merge-base/head-in-rev/default-branch/pr-files/blobrefs/basefileids/last-comment/pr-outcome).
 - **TTL'd entries** are lazily evicted on `Get` after expiry, in addition to the LRU bound.
 
 ### Redis / Valkey (opt-in, persistent, cross-replica)
@@ -227,8 +228,8 @@ Set `FETCH_CACHE_CAPACITY=1` to effectively disable all in-memory caching (the L
 Hit/miss counters per cache kind:
 
 ```prometheus
-flux_ai_bridge_fetch_cache_hits_total{kind="prs_walk|pr_files|blobrefs|basefileids|commit|merge_base|default_branch|prs_for_commit|last_comment|pr_outcome"}
-flux_ai_bridge_fetch_cache_misses_total{kind="prs_walk|pr_files|blobrefs|basefileids|commit|merge_base|default_branch|prs_for_commit|last_comment|pr_outcome"}
+flux_ai_bridge_fetch_cache_hits_total{kind="prs_walk|pr_files|blobrefs|basefileids|commit|merge_base|head_in_rev|default_branch|prs_for_commit|last_comment|pr_outcome"}
+flux_ai_bridge_fetch_cache_misses_total{kind="prs_walk|pr_files|blobrefs|basefileids|commit|merge_base|head_in_rev|default_branch|prs_for_commit|last_comment|pr_outcome"}
 ```
 
 Single-flight coalescing (the concurrent herd that never reached a walk):

@@ -95,6 +95,10 @@ var (
 	//     stale_head             — the cached PR lookup named a head GitHub no
 	//                              longer reports as the PR's head, so the PR is
 	//                              skipped for this event
+	//     head_not_deployed      — the PR's head commit isn't part of the deployed
+	//                              revision (a PR stacked on a merged branch, or a
+	//                              push not deployed yet), so the PR lookup drops
+	//                              it; counted once per lookup resolution
 	//     build_scope_unavailable — the Kustomization's exact build file set
 	//                              couldn't be resolved from the source artifact
 	//                              for this revision, so present-file PRs aren't
@@ -239,6 +243,7 @@ var (
 	//   - "prs_walk"       — whole PR-resolution result per source SHA (TTL'd)
 	//   - "prs_for_commit" — PR-numbers-for-commit (mutable, TTL'd)
 	//   - "commit"         — commit parent metadata (immutable)
+	//   - "head_in_rev"    — whether a PR head is part of a revision (immutable)
 	//   - "pr_files"       — a PR's changed-file list per head SHA (immutable)
 	//   - "blobrefs"       — resource IDs declared by a file blob (immutable)
 	//   - "basefileids"    — resource IDs a file declared at the PR base
@@ -256,7 +261,7 @@ var (
 	FetchCacheHits = prometheus.NewCounterVec(
 		prometheus.CounterOpts{
 			Name: "flux_ai_bridge_fetch_cache_hits_total",
-			Help: "GitHub-fetch cache hits per cache kind (prs_walk, prs_for_commit, commit, merge_base, default_branch, pr_files, blobrefs, basefileids, last_comment, pr_outcome).",
+			Help: "GitHub-fetch cache hits per cache kind (prs_walk, prs_for_commit, commit, merge_base, head_in_rev, default_branch, pr_files, blobrefs, basefileids, last_comment, pr_outcome).",
 		},
 		[]string{"kind"},
 	)
