@@ -981,7 +981,7 @@ func TestProcess_SelfRemoval_RetiresScopeFromLabelRoster(t *testing.T) {
 	proc := New(cfg, mcp, readiness.NewChecker(mcp), nil, commenter, nil, cache, slog.Default())
 	ctx := context.Background()
 	// A sibling Kustomization of the same PR fails on head h1.
-	_ = proc.reconcileLabels(ctx, "owner", "repo", "flux-system/other", "h1", 42, bridgegithub.OutcomeFailure)
+	_ = proc.reconcileLabels(ctx, "owner", "repo", "flux-system/other", bridgegithub.PRInfo{Number: 42, HeadSHA: "h1"}, bridgegithub.OutcomeFailure)
 	event := eventv1.Event{
 		InvolvedObject: corev1.ObjectReference{Kind: "Kustomization", Name: "legacy-crds", Namespace: "flux-system"},
 		Severity:       eventv1.EventSeverityError,
@@ -994,7 +994,8 @@ func TestProcess_SelfRemoval_RetiresScopeFromLabelRoster(t *testing.T) {
 		t.Errorf("removed child still in the label roster: %v", cache.PRScopes("owner", "repo", 42))
 	}
 	// A new head fixes the sibling; the removed child never reports again.
-	_ = proc.reconcileLabels(ctx, "owner", "repo", "flux-system/other", "h2", 42, bridgegithub.OutcomeSuccess)
+	_ = cache.SetPRHeadEpoch("owner", "repo", 42, "h2", "", 0) // the new head's visit
+	_ = proc.reconcileLabels(ctx, "owner", "repo", "flux-system/other", bridgegithub.PRInfo{Number: 42, HeadSHA: "h2"}, bridgegithub.OutcomeSuccess)
 	if label, _ := lastLabel(commenter.labelCalls, 42); label != bridgegithub.OutcomeSuccess {
 		t.Errorf("label on the new head = %q, want success (the removed child mustn't hold it)", label)
 	}

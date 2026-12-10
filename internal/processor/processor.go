@@ -18,6 +18,8 @@ import (
 	"bytes"
 	"cmp"
 	"context"
+	"crypto/sha256"
+	"encoding/hex"
 	"errors"
 	"fmt"
 	"hash/fnv"
@@ -90,6 +92,9 @@ type Commenter interface {
 	// clear a stale comment when posting is suppressed on a now-healthy PR.
 	RemoveComment(ctx context.Context, owner, repo, kustomizationNamespace, kustomizationName string, prNumber int) error
 	SetPRLabels(ctx context.Context, owner, repo string, prNumber int, headSHA string, outcome bridgegithub.Outcome) error
+	// LivePRHead reads the PR's current head SHA from GitHub, uncached (empty
+	// when GitHub returns none). The PR lookup is cached and can lag a push.
+	LivePRHead(ctx context.Context, owner, repo string, prNumber int) (string, error)
 }
 
 type Processor struct {
@@ -268,6 +273,9 @@ func (p *Processor) Process(ctx context.Context, event eventv1.Event, sha string
 		return fmt.Errorf("find pr: %w", err)
 	}
 	p.logger.Debug("pr lookup done", "count", len(prs))
+	if prs, err = p.resolveHeadEpochs(ctx, owner, repo, prs); err != nil {
+		return err
+	}
 
 	// Exact attribution scope. Resolve, from the source-controller artifact Flux
 	// actually built, the set of repo files that feed THIS Kustomization's build
@@ -383,7 +391,7 @@ func (p *Processor) Process(ctx context.Context, event eventv1.Event, sha string
 	// discovers an outage reports it instead of a no-op success.
 	var admissionErr error
 	for _, pr := range targets {
-		isNew, derr := p.dedupe.MarkPRIfNew(event.InvolvedObject.Namespace, event.InvolvedObject.Name, pr.Number, pr.HeadSHA, p.cfg.DedupePRReEvalTTL)
+		isNew, derr := p.dedupe.MarkPRIfNew(event.InvolvedObject.Namespace, event.InvolvedObject.Name, pr.Number, pr.AdmissionKey(), p.cfg.DedupePRReEvalTTL)
 		if derr != nil {
 			admissionErr = derr
 			// Dedup backend unhealthy: fail closed for THIS PR (skip) rather
@@ -397,6 +405,7 @@ func (p *Processor) Process(ctx context.Context, event eventv1.Event, sha string
 			p.logger.Info("PR already analysed at this head; skipping",
 				"owner", owner, "repo", repo, "pr", pr.Number, "head_sha", pr.HeadSHA)
 			metrics.PRsSkipped.WithLabelValues("deduped").Inc()
+			p.reassertPRLabel(ctx, owner, repo, pr)
 			continue
 		}
 		// Both the failed-only skip and the re-eval cap below key off the
@@ -405,7 +414,7 @@ func (p *Processor) Process(ctx context.Context, event eventv1.Event, sha string
 		var lastOutcome string
 		var outcomeSeen bool
 		if p.cfg.DedupePRReEvalTTL > 0 && (p.cfg.DedupeReEvalFailedOnly || p.cfg.DedupePRReEvalMax > 0) {
-			lastOutcome, outcomeSeen = p.dedupe.LastPROutcome(event.InvolvedObject.Namespace, event.InvolvedObject.Name, pr.Number, pr.HeadSHA)
+			lastOutcome, outcomeSeen = p.dedupe.LastPROutcome(event.InvolvedObject.Namespace, event.InvolvedObject.Name, pr.Number, pr.AdmissionKey())
 		}
 		// Re-eval-failed-only (default when re-eval is on): an isNew admission
 		// here is either a fresh PR-head or a TTL re-eval. If we analysed THIS
@@ -430,7 +439,8 @@ func (p *Processor) Process(ctx context.Context, event eventv1.Event, sha string
 			p.logger.Info("re-eval skipped: PR-head previously healthy, frozen until a new commit (DEDUPE_REEVAL_FAILED_ONLY)",
 				"owner", owner, "repo", repo, "pr", pr.Number, "head_sha", pr.HeadSHA)
 			metrics.PRsSkipped.WithLabelValues("reeval_skipped_healthy").Inc()
-			p.dedupe.RecordPROutcome(event.InvolvedObject.Namespace, event.InvolvedObject.Name, pr.Number, pr.HeadSHA, lastOutcome, p.outcomeRecordTTL(lastOutcome))
+			p.dedupe.RecordPROutcome(event.InvolvedObject.Namespace, event.InvolvedObject.Name, pr.Number, pr.AdmissionKey(), lastOutcome, p.outcomeRecordTTL(lastOutcome))
+			p.reassertPRLabel(ctx, owner, repo, pr)
 			continue
 		}
 		// Re-eval cap: the budget meters FAILING analyses only. An admitted head
@@ -450,7 +460,7 @@ func (p *Processor) Process(ctx context.Context, event eventv1.Event, sha string
 		// there a spent budget persists until eviction or restart. A new
 		// commit (new head SHA) always starts at zero.
 		if p.cfg.DedupePRReEvalMax > 0 && p.cfg.DedupePRReEvalTTL > 0 && outcomeSeen {
-			if n := p.dedupe.PRReEvalCount(event.InvolvedObject.Namespace, event.InvolvedObject.Name, pr.Number, pr.HeadSHA); n >= p.cfg.DedupePRReEvalMax {
+			if n := p.dedupe.PRReEvalCount(event.InvolvedObject.Namespace, event.InvolvedObject.Name, pr.Number, pr.AdmissionKey()); n >= p.cfg.DedupePRReEvalMax {
 				p.logger.Info("re-eval budget spent (DEDUPE_PR_REEVAL_MAX); PR won't trigger analysis but piggybacks on siblings",
 					"owner", owner, "repo", repo, "pr", pr.Number, "head_sha", pr.HeadSHA,
 					"reeval_count", n, "max", p.cfg.DedupePRReEvalMax)
@@ -458,8 +468,11 @@ func (p *Processor) Process(ctx context.Context, event eventv1.Event, sha string
 				// Refresh the counter (its TTL) so exhaustion holds while the
 				// failing streak keeps firing events, and the outcome record so
 				// re-eval detection keeps working.
-				p.dedupe.IncrPRReEval(event.InvolvedObject.Namespace, event.InvolvedObject.Name, pr.Number, pr.HeadSHA, p.reEvalRecordTTL())
-				p.dedupe.RecordPROutcome(event.InvolvedObject.Namespace, event.InvolvedObject.Name, pr.Number, pr.HeadSHA, lastOutcome, p.outcomeRecordTTL(lastOutcome))
+				p.dedupe.IncrPRReEval(event.InvolvedObject.Namespace, event.InvolvedObject.Name, pr.Number, pr.AdmissionKey(), p.reEvalRecordTTL())
+				p.dedupe.RecordPROutcome(event.InvolvedObject.Namespace, event.InvolvedObject.Name, pr.Number, pr.AdmissionKey(), lastOutcome, p.outcomeRecordTTL(lastOutcome))
+				// Without a sibling analysis nothing delivers to this PR, so
+				// re-apply its head's label like the other skip paths do.
+				p.reassertPRLabel(ctx, owner, repo, pr)
 				// The cap bounds ANALYSIS cost (readiness poll + LLM), not
 				// delivery: when ANOTHER PR on this Kustomization still has
 				// budget and triggers the analysis below, the body is built
@@ -516,9 +529,9 @@ func (p *Processor) Process(ctx context.Context, event eventv1.Event, sha string
 			switch {
 			case keepMark[pr.Number]:
 			case rateLimitCooldown > 0:
-				p.dedupe.ExpirePR(event.InvolvedObject.Namespace, event.InvolvedObject.Name, pr.Number, pr.HeadSHA, rateLimitCooldown)
+				p.dedupe.ExpirePR(event.InvolvedObject.Namespace, event.InvolvedObject.Name, pr.Number, pr.AdmissionKey(), rateLimitCooldown)
 			default:
-				p.dedupe.ForgetPR(event.InvolvedObject.Namespace, event.InvolvedObject.Name, pr.Number, pr.HeadSHA)
+				p.dedupe.ForgetPR(event.InvolvedObject.Namespace, event.InvolvedObject.Name, pr.Number, pr.AdmissionKey())
 			}
 		}
 	}()
@@ -1039,6 +1052,24 @@ func (p *Processor) deliver(ctx context.Context, d prDelivery, prs []bridgegithu
 	// applies to the marks of PRs whose labels failed (not kept).
 	var labelCooldown time.Duration
 	for _, pr := range prs {
+		obsolete, err := p.visitObsolete(owner, repo, pr)
+		if err != nil {
+			// Not knowing whether this analysis is still current, change
+			// nothing; the marks not yet kept are released, so a later event
+			// retries.
+			return labelCooldown, err
+		}
+		if obsolete {
+			// The PR moved to another head, or left this head and came back,
+			// while this analysis ran: it describes a cluster state the PR has
+			// left, so it must neither replace nor remove the comment of the
+			// current visit, nor label, nor change the roster. The mark is
+			// kept: this visit is over, nothing retries it.
+			p.logger.Info("skipping PR delivery: the PR moved to another head or visit since this analysis started",
+				"owner", owner, "repo", repo, "pr", pr.Number, "head_sha", pr.HeadSHA, "kustomization", scope)
+			keepMark[pr.Number] = true
+			continue
+		}
 		if d.suppress {
 			// Healthy + COMMENT_ON_SUCCESS=false: post nothing, and clear any
 			// stale comment from an earlier failing run (cache-guarded → a
@@ -1068,7 +1099,13 @@ func (p *Processor) deliver(ctx context.Context, d prDelivery, prs []bridgegithu
 				"kustomization", scope,
 				"resources", d.resources)
 		}
-		if err := p.reconcileLabels(ctx, owner, repo, scope, pr.HeadSHA, pr.Number, d.outcome); err != nil {
+		if err := p.reconcileLabels(ctx, owner, repo, scope, pr, d.outcome); errors.Is(err, errVisitObsolete) {
+			// The PR moved on during delivery: the label and roster belong to
+			// the visit it moved to. Nothing to retry, but nothing was settled
+			// either, so the scope isn't retired and no outcome is recorded.
+			keepMark[pr.Number] = true
+			continue
+		} else if err != nil {
 			// The comment landed but the label didn't. Keeping the mark (and
 			// recording the outcome) would leave the label wrong until a new
 			// commit; instead the mark rolls back, so the next event retries —
@@ -1077,10 +1114,34 @@ func (p *Processor) deliver(ctx context.Context, d prDelivery, prs []bridgegithu
 			labelCooldown = max(labelCooldown, bridgegithub.RateLimitCooldown(err))
 			continue
 		}
-		keepMark[pr.Number] = true
 		if d.retireScope && p.cfg.PRLabelEnabled {
+			// Checked again right before the removal: the PR may have moved
+			// during the label write, and a visit that still carries this
+			// Kustomization must keep waiting for its report. Unreadable, the
+			// mark is released, so a later event retries the retirement.
+			obsolete, err := p.visitObsolete(owner, repo, pr)
+			if err != nil {
+				p.logger.Warn("Kustomization retirement deferred: PR head visit unreadable",
+					"owner", owner, "repo", repo, "pr", pr.Number, "kustomization", scope, "error", err.Error())
+				continue
+			}
+			if obsolete {
+				p.logger.Info("Kustomization not retired from the PR roster: the PR moved to another head or visit during delivery",
+					"owner", owner, "repo", repo, "pr", pr.Number, "head_sha", pr.HeadSHA, "kustomization", scope)
+				keepMark[pr.Number] = true
+				continue
+			}
+			// Deleted with this head, it doesn't report on a return either.
+			// Retired in the head's set first: not saved, the mark is
+			// released and a later event retries the whole retirement.
+			if err := p.dedupe.RetireHeadScope(owner, repo, pr.Number, pr.HeadSHA, scope, p.scopeOutcomeTTL()); err != nil {
+				p.logger.Warn("Kustomization retirement deferred: could not record it for its head",
+					"owner", owner, "repo", repo, "pr", pr.Number, "kustomization", scope, "error", err.Error())
+				continue
+			}
 			p.dedupe.RemovePRScope(owner, repo, pr.Number, scope)
 		}
+		keepMark[pr.Number] = true
 		// Record this head's outcome so a later re-eval can skip re-polling it
 		// when it was healthy (DEDUPE_REEVAL_FAILED_ONLY) and detect that the
 		// head was analysed before (DEDUPE_PR_REEVAL_MAX counts re-evals only
@@ -1097,14 +1158,14 @@ func (p *Processor) deliver(ctx context.Context, d prDelivery, prs []bridgegithu
 				// commit. A record of its own lets the re-eval retry the LLM.
 				recorded = outcomeRecordSuccessNoLLM
 			}
-			p.dedupe.RecordPROutcome(d.ns, d.name, pr.Number, pr.HeadSHA, recorded, p.outcomeRecordTTL(recorded))
+			p.dedupe.RecordPROutcome(d.ns, d.name, pr.Number, pr.AdmissionKey(), recorded, p.outcomeRecordTTL(recorded))
 		}
 		// Budget accounting happens AFTER the analysis, and only for re-evals
 		// that concluded failed/warning: a healthy re-eval is the recovery the
 		// re-eval exists to catch (and flips the head back to cost-free
 		// failed-only skips), so it never burns budget.
 		if d.wasReEval[pr.Number] && d.outcome != bridgegithub.OutcomeSuccess && p.cfg.DedupePRReEvalMax > 0 {
-			p.dedupe.IncrPRReEval(d.ns, d.name, pr.Number, pr.HeadSHA, p.reEvalRecordTTL())
+			p.dedupe.IncrPRReEval(d.ns, d.name, pr.Number, pr.AdmissionKey(), p.reEvalRecordTTL())
 		}
 	}
 	return labelCooldown, nil
@@ -1207,10 +1268,27 @@ func (p *Processor) reEvalRecordTTL() time.Duration {
 }
 
 // labelStateTTL bounds the per-PR-head scope→outcome records that back label
-// aggregation. Refreshed on every event, so it only matters once a PR-head goes
-// quiet; generous enough to survive normal reconcile gaps, short enough that a
-// stale PR-head's record self-cleans from Redis.
+// aggregation. Refreshed on every event for the head (delivered or skipped),
+// so it only matters once a PR-head goes quiet; generous enough to survive
+// normal reconcile gaps, short enough that a stale PR-head's record self-cleans
+// from Redis.
 const labelStateTTL = 7 * 24 * time.Hour
+
+// scopeOutcomeTTL is how long a head's scope outcomes, and the PR roster that
+// decides whether they are complete, are kept. A skipped
+// head's label is re-asserted from them, so they must last as long as its
+// admission mark or its outcome record can keep it from being re-analysed.
+// With re-eval on, the mark lives for the floor, and a success outcome record
+// (the frozen-healthy skip) for the floor plus at least labelStateTTL: the
+// outcomes live as long as that record. With re-eval off, the mark lives until
+// the persistence backstop, so the outcomes do too (0: no expiry of their
+// own).
+func (p *Processor) scopeOutcomeTTL() time.Duration {
+	if floor := p.cfg.DedupePRReEvalTTL; floor > 0 {
+		return floor + max(labelStateTTL, floor)
+	}
+	return 0
+}
 
 // reconcileLabels applies the outcome-driven PR labels when PR_LABEL_ENABLED is
 // set. It runs independently of comment delivery — whether the comment was
@@ -1229,16 +1307,403 @@ const labelStateTTL = 7 * 24 * time.Hour
 // → flux-success." We record this Kustomization's outcome into the per-PR-head
 // map and label from the aggregate of all recorded scopes — so a later healthy
 // event for one Kustomization can't flip the PR green while another is still
-// red. scope is "<ns>/<name>"; headSHA scopes the map to the current PR head.
-func (p *Processor) reconcileLabels(ctx context.Context, owner, repo, scope, headSHA string, prNumber int, outcome bridgegithub.Outcome) error {
+// red. scope is "<ns>/<name>"; the map belongs to the PR's current head visit
+// (pr.AdmissionKey), so a return to a head starts from an empty map.
+//
+// A visit the PR has left returns errVisitObsolete: the label and the roster
+// belong to the visit the PR moved to, whose own events write them. Its outcome
+// is still recorded (under its own visit, read by nothing current), but the
+// roster is left alone: a scope it added would hold the current visit's
+// flux-success for a Kustomization that visit may never report. deliver keeps
+// the admission mark (nothing to retry) but treats the delivery as obsolete,
+// not as done.
+func (p *Processor) reconcileLabels(ctx context.Context, owner, repo, scope string, pr bridgegithub.PRInfo, outcome bridgegithub.Outcome) error {
 	if !p.cfg.PRLabelEnabled {
 		return nil
 	}
-	p.dedupe.PutScopeOutcome(owner, repo, prNumber, headSHA, scope, string(outcome), labelStateTTL)
+	p.dedupe.PutScopeOutcome(owner, repo, pr.Number, pr.AdmissionKey(), scope, string(outcome), p.scopeOutcomeTTL())
+	if obsolete, err := p.visitObsolete(owner, repo, pr); err != nil {
+		return err
+	} else if obsolete {
+		p.logger.Info("skipping PR label and roster update: the PR moved to another head or visit since this analysis started",
+			"owner", owner, "repo", repo, "pr", pr.Number, "head_sha", pr.HeadSHA, "epoch", pr.Epoch, "kustomization", scope)
+		return errVisitObsolete
+	}
 	// Add this Kustomization to the PR's head-independent roster, so a later head
 	// (a new push) knows this scope is expected before declaring success.
-	p.dedupe.AddPRScope(owner, repo, prNumber, scope, labelStateTTL)
-	return p.applyPRLabel(ctx, owner, repo, prNumber, headSHA, outcome)
+	p.dedupe.AddPRScope(owner, repo, pr.Number, scope, p.scopeOutcomeTTL())
+	// And to the head's own set, which a later return to the head re-lists.
+	// Not saved, the delivery is retried: skipped events would only backfill
+	// it, and a return before then would turn green without this scope.
+	if err := p.dedupe.AddHeadScope(owner, repo, pr.Number, pr.HeadSHA, scope, p.scopeOutcomeTTL()); err != nil {
+		p.logger.Warn("PR label update deferred: could not record the Kustomization for its head",
+			"owner", owner, "repo", repo, "pr", pr.Number, "head_sha", pr.HeadSHA, "kustomization", scope, "error", err.Error())
+		return fmt.Errorf("record the head's Kustomization: %w", err)
+	}
+	err := p.applyPRLabel(ctx, owner, repo, pr, outcome)
+	if errors.Is(err, bridgegithub.ErrPRHeadMoved) {
+		return fmt.Errorf("%w: %w", errVisitObsolete, err)
+	}
+	return err
+}
+
+// resolveHeadEpochs sets the epoch of each open PR's head visit and drops PRs
+// whose looked-up head isn't the PR's live head.
+//
+// A PR is analysed once per head, but a PR can return to a head it had left (a
+// force-push back). The code is the same, but the cluster isn't: the deploy
+// rolled back to that head, and the rollback can fail on its own. So each
+// visit gets its own epoch, and the dedupe records (admission mark, outcome
+// record, re-eval budget, scope outcomes) are keyed by head plus epoch
+// (PRInfo.AdmissionKey): a returning head is analysed again for every
+// Kustomization, and its label is aggregated only from this visit's outcomes,
+// so it is held at flux-warning until all of them report again. Nothing is
+// deleted, so there is no reset to fail or to race with a delivery.
+//
+// The epoch is derived from the visit it follows (nextHeadEpoch), so workers
+// and replicas that handle events of the same return concurrently agree on
+// it without a lock.
+//
+// The PR lookup is cached and can name a head the PR has left, which would
+// read as a return. So a head that differs from the one recorded for the PR
+// counts only once GitHub confirms it as the live head (one uncached read per
+// such event). A lookup GitHub contradicts is stale: the PR is dropped from
+// this event, whose analysis would describe a head the PR doesn't carry; the
+// events of the live head report it. A head's first recorded visit keeps an
+// empty epoch, so the bridge's existing records still apply after an upgrade;
+// in memory, once a visit was evicted, it gets one naming the eviction count
+// instead (see FirstVisitEpoch), so a lost visit can't revive an earlier
+// visit's records.
+//
+// A dedupe backend error reading the visit fails the event like a failed
+// admission write does ("dedupe unavailable"): analysed without its visit, a
+// head would leave the previous head recorded, and a later return to that
+// head would look like its old visit. An error reading the live head, or
+// recording the visit, drops the PR from this event for the same reason; a
+// later event retries.
+//
+// The record is read again before the head's Kustomizations are put back on
+// the roster and again before the visit is written, and the resolution starts
+// over (confirming the live head again) if another worker changed it
+// meanwhile (the live-head read takes a GitHub round trip), so a delayed
+// worker neither overwrites a newer visit nor lists its head's Kustomizations
+// for it. Without a compare-and-set (no
+// scripts or transactions on the backend), the remaining window is the one
+// backend round trip between that read and the write, and needs two head
+// changes within it.
+func (p *Processor) resolveHeadEpochs(ctx context.Context, owner, repo string, prs []bridgegithub.PRInfo) ([]bridgegithub.PRInfo, error) {
+	out := make([]bridgegithub.PRInfo, 0, len(prs))
+	for _, pr := range prs {
+		if pr.State != "open" || pr.HeadSHA == "" {
+			out = append(out, pr)
+			continue
+		}
+		resolved, ok, err := p.resolveHeadEpoch(ctx, owner, repo, pr)
+		if err != nil {
+			metrics.PRsSkipped.WithLabelValues("dedupe_unhealthy").Inc()
+			return nil, fmt.Errorf("dedupe unavailable: PR head visit unreadable: %w", err)
+		}
+		if ok {
+			out = append(out, resolved)
+		}
+	}
+	return out, nil
+}
+
+// fillHeadScopes completes the head's set from the outcomes recorded under
+// visitKey (one of the head's visits) and returns the set. It is how heads
+// analysed before the set existed get one, and how a delivery's failed write
+// of it is repaired. A Kustomization whose outcome record there is its own
+// removal goes in as retired, so it isn't waited for. A head without a set
+// gets the whole one in a single write, so it can't be left partial and
+// then trusted; entries of a set already there are left as they are, since
+// a report or retirement since is newer than the outcomes. A complete set is
+// renewed, so it lives as long as the outcomes and roster skipped events
+// renew. The error is the backend's: a read error (of the set or the
+// outcomes) wraps errHeadScopesUnreadable. onlyWithoutSet leaves a set
+// already there untouched.
+func (p *Processor) fillHeadScopes(owner, repo string, pr bridgegithub.PRInfo, visitKey string, onlyWithoutSet bool) (map[string]bool, error) {
+	set, err := p.dedupe.ReadHeadScopes(owner, repo, pr.Number, pr.HeadSHA)
+	if err != nil {
+		return nil, fmt.Errorf("%w: %w", errHeadScopesUnreadable, err)
+	}
+	if onlyWithoutSet && len(set) > 0 {
+		return set, nil
+	}
+	outcomes, err := p.dedupe.ReadScopeOutcomes(owner, repo, pr.Number, visitKey)
+	if err != nil {
+		return nil, fmt.Errorf("%w: %w", errHeadScopesUnreadable, err)
+	}
+	missing := map[string]bool{}
+	for scope := range outcomes {
+		if _, ok := set[scope]; ok {
+			continue
+		}
+		ns, name, _ := strings.Cut(scope, "/")
+		rec, ok := p.dedupe.LastPROutcome(ns, name, pr.Number, visitKey)
+		missing[scope] = ok && rec == outcomeRecordSelfRemoval
+	}
+	if len(missing) == 0 {
+		if len(set) > 0 {
+			p.dedupe.TouchHeadScopes(owner, repo, pr.Number, pr.HeadSHA, p.scopeOutcomeTTL())
+		}
+		return set, nil
+	}
+	if err := p.dedupe.WriteHeadScopes(owner, repo, pr.Number, pr.HeadSHA, missing, len(set) > 0, p.scopeOutcomeTTL()); err != nil {
+		return nil, err
+	}
+	for scope, retired := range missing {
+		set[scope] = retired
+	}
+	return set, nil
+}
+
+// backfillHeadScopes fills the head's set from the outcomes of pr's visit (see
+// fillHeadScopes), on events skipped for the head. Best-effort: a later
+// skipped event retries.
+func (p *Processor) backfillHeadScopes(owner, repo string, pr bridgegithub.PRInfo) {
+	if _, err := p.fillHeadScopes(owner, repo, pr, pr.AdmissionKey(), false); err != nil {
+		p.logger.Debug("head Kustomization backfill failed; a later event retries",
+			"owner", owner, "repo", repo, "pr", pr.Number, "head_sha", pr.HeadSHA, "error", err.Error())
+	}
+}
+
+// errHeadScopesUnreadable wraps a backend error reading a head's expected
+// Kustomizations (see relistHeadScopes).
+var errHeadScopesUnreadable = errors.New("head's Kustomizations unreadable")
+
+// relistHeadScopes puts the head's expected Kustomizations (AddHeadScope:
+// every one that reported on a visit to the head, until the head de-scoped or
+// retired it) back on the PR's roster when a new visit to the head starts.
+// The roster is shared by the PR's heads, so a head the PR moved to meanwhile
+// can have de-scoped some of them, and a pending de-scope marker would keep
+// them off; the return carries them again and its rollback redeploys them, so
+// its flux-success must wait for their reports too. The set is per head, not
+// per visit, so a visit that ended before all of them reported doesn't shrink
+// it, and a Kustomization the head retired (it reported its own removal) is
+// marked so and left off. The new visit's outcomes stay empty. A head never
+// visited has an empty set and costs two reads.
+func (p *Processor) relistHeadScopes(owner, repo string, pr bridgegithub.PRInfo) error {
+	if !p.cfg.PRLabelEnabled {
+		return nil
+	}
+	// A head analysed before the set existed has outcomes only under the
+	// plain head key (its visits then), so a head without a set gets one from
+	// them first. A head with one keeps it: a de-scope since dropped the
+	// Kustomization from the set, but not from those older outcomes.
+	set, err := p.fillHeadScopes(owner, repo, pr, pr.HeadSHA, true)
+	if err != nil {
+		return err
+	}
+	for scope, retired := range set {
+		if retired {
+			continue
+		}
+		if err := p.dedupe.ListPRScope(owner, repo, pr.Number, scope, p.scopeOutcomeTTL()); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+// visitTTL is the lifetime of a PR's recorded head visit, renewed on every
+// event for the head. A lost visit reads as a head's first visit, and a return
+// to a head whose first visit's records are still held would then be skipped.
+// So the visit outlives every record keyed by it that an event writes: the
+// longest is a success outcome record (floor plus at least labelStateTTL),
+// and records without their own expiry live until the persistence backstop
+// (none without one: then neither does the visit). visitTTLMargin covers an
+// analysis that writes its records after the visit was renewed.
+func (p *Processor) visitTTL() time.Duration {
+	floor := max(p.cfg.DedupePRReEvalTTL, 0)
+	if floor == 0 && p.cfg.DedupePersistenceMaxTTL <= 0 {
+		return 0
+	}
+	longest := floor + max(labelStateTTL, floor)
+	if floor == 0 {
+		longest = max(longest, p.cfg.DedupePersistenceMaxTTL)
+	}
+	return longest + visitTTLMargin
+}
+
+// visitTTLMargin: see visitTTL.
+const visitTTLMargin = time.Hour
+
+// headVisitAttempts bounds how often resolveHeadEpoch starts over because
+// another worker changed the PR's recorded visit while it confirmed the head.
+const headVisitAttempts = 3
+
+// resolveHeadEpoch is resolveHeadEpochs for one open PR; ok is false when the
+// PR is dropped from this event, err is set when its visit can't be read.
+func (p *Processor) resolveHeadEpoch(ctx context.Context, owner, repo string, pr bridgegithub.PRInfo) (bridgegithub.PRInfo, bool, error) {
+	for range headVisitAttempts {
+		head, epoch, known, err := p.dedupe.PRHeadEpoch(owner, repo, pr.Number)
+		if err != nil {
+			return pr, false, err
+		}
+		if known && strings.EqualFold(head, pr.HeadSHA) {
+			pr.Epoch = epoch
+			p.dedupe.TouchPRHeadEpoch(owner, repo, pr.Number, p.visitTTL())
+			return pr, true, nil
+		}
+		// A head's first recorded visit keeps the plain head key, unless the
+		// backend may have lost a visit (see FirstVisitEpoch).
+		next := p.dedupe.FirstVisitEpoch()
+		if known {
+			live, lerr := p.commenter.LivePRHead(ctx, owner, repo, pr.Number)
+			if lerr != nil {
+				p.logger.Warn("skipping PR: its live head can't be read to confirm a head change",
+					"owner", owner, "repo", repo, "pr", pr.Number, "head_sha", pr.HeadSHA, "error", lerr.Error())
+				return pr, false, nil
+			}
+			if live != "" && !strings.EqualFold(live, pr.HeadSHA) {
+				p.logger.Info("skipping PR: the PR lookup is stale, the PR head moved on",
+					"owner", owner, "repo", repo, "pr", pr.Number, "head_sha", pr.HeadSHA, "live_head", live)
+				metrics.PRsSkipped.WithLabelValues("stale_head").Inc()
+				return pr, false, nil
+			}
+			next = nextHeadEpoch(head, epoch, pr.HeadSHA)
+		}
+		// Re-read: another worker may have recorded a visit while this one
+		// confirmed the head; start over from it (confirming the live head
+		// again) instead of overwriting it. An unreadable record can't be
+		// checked, so nothing is written over it. Checked before the roster
+		// changes below and again before the visit is written, so neither
+		// lands for a visit another worker has already replaced.
+		unchanged := func() (bool, error) {
+			h2, e2, k2, err := p.dedupe.PRHeadEpoch(owner, repo, pr.Number)
+			return err == nil && k2 == known && h2 == head && e2 == epoch, err
+		}
+		if ok, err := unchanged(); err != nil {
+			return pr, false, err
+		} else if !ok {
+			continue
+		}
+		// The roster is ready before the visit is published: once recorded,
+		// other workers adopt the visit and label it, and later events take the
+		// same-head path above, so nothing would list the head's Kustomizations
+		// afterwards. An unreadable set fails the event like the visit; one that
+		// can't be listed skips the PR, so a later event retries it all.
+		if err := p.relistHeadScopes(owner, repo, pr); err != nil {
+			if errors.Is(err, errHeadScopesUnreadable) {
+				return pr, false, err
+			}
+			p.logger.Warn("skipping PR: the Kustomizations of its head can't be put back on its roster",
+				"owner", owner, "repo", repo, "pr", pr.Number, "head_sha", pr.HeadSHA, "error", err.Error())
+			return pr, false, nil
+		}
+		if ok, err := unchanged(); err != nil {
+			return pr, false, err
+		} else if !ok {
+			continue
+		}
+		if err := p.dedupe.SetPRHeadEpoch(owner, repo, pr.Number, pr.HeadSHA, next, p.visitTTL()); err != nil {
+			p.logger.Warn("skipping PR: its head visit can't be recorded",
+				"owner", owner, "repo", repo, "pr", pr.Number, "head_sha", pr.HeadSHA, "error", err.Error())
+			return pr, false, nil
+		}
+		pr.Epoch = next
+		if known {
+			p.logger.Info("PR head changed; this visit to the head is analysed afresh",
+				"owner", owner, "repo", repo, "pr", pr.Number, "head_sha", pr.HeadSHA, "previous_head", head, "epoch", next)
+		} else if next != "" {
+			p.logger.Info("PR has no recorded head visit and the in-memory dedupe has evicted visits; this head is analysed afresh",
+				"owner", owner, "repo", repo, "pr", pr.Number, "head_sha", pr.HeadSHA, "epoch", next)
+		}
+		return pr, true, nil
+	}
+	p.logger.Warn("skipping PR: its head visit kept changing while it was resolved",
+		"owner", owner, "repo", repo, "pr", pr.Number, "head_sha", pr.HeadSHA)
+	return pr, false, nil
+}
+
+// nextHeadEpoch derives the epoch of a visit to head from the visit it
+// follows. Every worker that read the same previous visit derives the same
+// epoch, and each epoch hashes the chain of visits before it, so a later
+// return to the same head gets a new one.
+func nextHeadEpoch(prevHead, prevEpoch, head string) string {
+	sum := sha256.Sum256([]byte(strings.ToLower(prevHead) + "|" + prevEpoch + "|" + strings.ToLower(head)))
+	return hex.EncodeToString(sum[:8])
+}
+
+// errVisitObsolete is the answer of applyPRLabel and reconcileLabels for a
+// visit that is no longer the PR's current one (see visitObsolete), and of
+// reconcileLabels for a head SetPRLabels found moved: nothing was labelled,
+// and the PR's roster was left alone.
+var errVisitObsolete = errors.New("the PR moved to another head, or returned to this one, since the analysis started")
+
+// visitObsolete reports whether pr's head visit is no longer the PR's current
+// one: the recorded visit is of another head (the PR moved on), or of the same
+// head in a later epoch (the PR left the head and came back). An analysis of
+// that visit still in flight describes a cluster state the PR has left, so it
+// must not change the comment, the label or the roster, which the current
+// visit's events own. A recorded visit always names a head GitHub confirmed as
+// live (see resolveHeadEpoch), so another head there means the PR moved. A PR
+// without a head has no visit (resolveHeadEpochs passes it through).
+//
+// No recorded visit is current only for an analysis under the epoch the next
+// event would give the head (FirstVisitEpoch): a first visit, or one from
+// before visits were recorded. Any other epoch was recorded and has since
+// been lost (evicted in memory, where FirstVisitEpoch has moved on since), and
+// a later visit may have replaced it before the loss, so the analysis fails
+// closed as obsolete.
+//
+// An unreadable record returns the error: the caller can't tell an obsolete
+// visit from the current one, so it changes nothing and leaves the PR to a
+// later event.
+func (p *Processor) visitObsolete(owner, repo string, pr bridgegithub.PRInfo) (bool, error) {
+	if pr.HeadSHA == "" {
+		return false, nil
+	}
+	head, epoch, known, err := p.dedupe.PRHeadEpoch(owner, repo, pr.Number)
+	if err != nil {
+		return false, fmt.Errorf("dedupe unavailable: PR head visit unreadable: %w", err)
+	}
+	if !known {
+		return pr.Epoch != p.dedupe.FirstVisitEpoch(), nil
+	}
+	return !strings.EqualFold(head, pr.HeadSHA) || epoch != pr.Epoch, nil
+}
+
+// reassertPRLabel rewrites the PR's label from the outcomes already recorded
+// for pr's head visit, on an event whose analysis is skipped because this head was
+// analysed before. Without it, a PR whose head returns to an analysed commit
+// (a force-push back) keeps the label last written for the commit it left,
+// since the skipped head never reaches delivery again. A head with no recorded
+// outcome is left alone: its analysis hasn't delivered yet, or the records
+// expired, and its own delivery labels it. The write is cheap when nothing
+// changed: SetPRLabels returns before any GitHub call when its record already
+// holds this head's aggregate, which also keeps a reviewer's manual label
+// removal standing for the head. A failure is logged only; a later event
+// retries.
+func (p *Processor) reassertPRLabel(ctx context.Context, owner, repo string, pr bridgegithub.PRInfo) {
+	if !p.cfg.PRLabelEnabled || pr.HeadSHA == "" {
+		return
+	}
+	if len(p.dedupe.ScopeOutcomes(owner, repo, pr.Number, pr.AdmissionKey())) == 0 {
+		return
+	}
+	// Keep the outcomes alive while the head's events keep being skipped: a
+	// green head frozen for longer than labelStateTTL would otherwise lose them
+	// and, after a push and a force-push back, have nothing to re-assert from.
+	// The roster goes with them: expired, it reads as empty, and a head on
+	// which only some scopes reported would be re-asserted as flux-success.
+	p.dedupe.TouchScopeOutcomes(owner, repo, pr.Number, pr.AdmissionKey(), p.scopeOutcomeTTL())
+	p.dedupe.TouchPRScopes(owner, repo, pr.Number, p.scopeOutcomeTTL())
+	// The head's own set too, backfilled from the outcomes (a retired or
+	// de-scoped Kustomization isn't added back): it is missing for heads
+	// analysed before it existed, or when a delivery's write of it failed.
+	// Only while this event's visit is current: a delayed event of a visit
+	// the PR left (it returned since, and a de-scope dropped a Kustomization
+	// from the set) would add back what the current visit took off.
+	if obsolete, err := p.visitObsolete(owner, repo, pr); err != nil || obsolete {
+		return
+	}
+	p.backfillHeadScopes(owner, repo, pr)
+	if err := p.applyPRLabel(ctx, owner, repo, pr, bridgegithub.OutcomeNone); err != nil {
+		p.logger.Debug("PR label re-assert on a skipped head failed; a later event retries",
+			"owner", owner, "repo", repo, "pr", pr.Number, "head_sha", pr.HeadSHA, "error", err.Error())
+	}
 }
 
 // applyPRLabel computes the PR-global aggregate from the per-head scope outcomes
@@ -1273,18 +1738,29 @@ func (p *Processor) reconcileLabels(ctx context.Context, owner, repo, scope, hea
 // fallback is this event's own outcome, used when no scopes are recorded (cache
 // unavailable) so single-Kustomization labelling still works without persistence;
 // an empty roster is trivially "covered", so that path also labels eagerly.
-func (p *Processor) applyPRLabel(ctx context.Context, owner, repo string, prNumber int, headSHA string, fallback bridgegithub.Outcome) error {
+//
+// A visit that is no longer the PR's current one writes nothing and returns
+// errVisitObsolete; the current visit's events label the PR.
+func (p *Processor) applyPRLabel(ctx context.Context, owner, repo string, pr bridgegithub.PRInfo, fallback bridgegithub.Outcome) error {
+	prNumber, headSHA := pr.Number, pr.HeadSHA
 	mu := &p.labelLocks[labelLockIndex(owner, repo, prNumber)]
 	mu.Lock()
 	defer mu.Unlock()
-	agg, skip, rosterErr := p.prLabelAggregate(owner, repo, prNumber, headSHA, fallback, true)
+	if obsolete, err := p.visitObsolete(owner, repo, pr); err != nil {
+		return err
+	} else if obsolete {
+		p.logger.Info("skipping PR label write: the PR moved to another head or visit since this analysis started",
+			"owner", owner, "repo", repo, "pr", prNumber, "head_sha", headSHA, "epoch", pr.Epoch)
+		return errVisitObsolete
+	}
+	agg, skip, rosterErr := p.prLabelAggregate(owner, repo, pr, fallback, true)
 	if skip {
 		return nil
 	}
 	if err := p.writePRLabels(ctx, owner, repo, prNumber, headSHA, agg); err != nil {
 		return err
 	}
-	if again, skip, againErr := p.prLabelAggregate(owner, repo, prNumber, headSHA, fallback, false); !skip {
+	if again, skip, againErr := p.prLabelAggregate(owner, repo, pr, fallback, false); !skip {
 		if again != agg {
 			p.logger.Info("PR label aggregate changed during the label write (another replica recorded an outcome); rewriting",
 				"owner", owner, "repo", repo, "pr", prNumber, "head_sha", headSHA, "written", string(agg), "aggregate", string(again))
@@ -1304,8 +1780,9 @@ func (p *Processor) applyPRLabel(ctx context.Context, owner, repo string, prNumb
 // returns the label to write (see applyPRLabel). skip reports a clear that
 // must not happen yet; rosterErr is set when success was held because the
 // roster couldn't be read. logHold logs why success was held.
-func (p *Processor) prLabelAggregate(owner, repo string, prNumber int, headSHA string, fallback bridgegithub.Outcome, logHold bool) (agg bridgegithub.Outcome, skip bool, rosterErr error) {
-	scopes := p.dedupe.ScopeOutcomes(owner, repo, prNumber, headSHA)
+func (p *Processor) prLabelAggregate(owner, repo string, pr bridgegithub.PRInfo, fallback bridgegithub.Outcome, logHold bool) (agg bridgegithub.Outcome, skip bool, rosterErr error) {
+	prNumber, headSHA := pr.Number, pr.HeadSHA
+	scopes := p.dedupe.ScopeOutcomes(owner, repo, prNumber, pr.AdmissionKey())
 	agg = aggregatePRLabelOutcome(scopes)
 	if len(scopes) == 0 {
 		agg = fallback
@@ -1353,11 +1830,22 @@ func (p *Processor) prLabelAggregate(owner, repo string, prNumber int, headSHA s
 // writePRLabels sets the PR's labels to agg and logs the result.
 func (p *Processor) writePRLabels(ctx context.Context, owner, repo string, prNumber int, headSHA string, agg bridgegithub.Outcome) error {
 	if err := p.commenter.SetPRLabels(ctx, owner, repo, prNumber, headSHA, agg); err != nil {
-		// Another replica is reconciling this PR's labels: expected with
-		// several replicas, and the returned error makes a later event retry.
-		if errors.Is(err, bridgegithub.ErrPRLabelsLocked) {
-			p.logger.Debug("PR label update deferred: another replica holds the label lock",
-				"owner", owner, "repo", repo, "pr", prNumber, "aggregate", string(agg))
+		// The PR moved to another head since its (cached) lookup: this
+		// aggregate describes a commit the PR no longer carries, so nothing was
+		// written. Returned, not swallowed: delivery treats it as an obsolete
+		// visit (see reconcileLabels), and a de-scope lists its scope again
+		// (see descopeLabel), since the PR's current head decides both.
+		if errors.Is(err, bridgegithub.ErrPRHeadMoved) {
+			p.logger.Info("PR label not written: the PR head moved past the analysed commit",
+				"owner", owner, "repo", repo, "pr", prNumber, "head_sha", headSHA, "aggregate", string(agg), "detail", err.Error())
+			return err
+		}
+		// Another replica is reconciling this PR's labels, or an earlier write
+		// hit a rate limit whose cooldown runs: expected, and the returned error
+		// makes a later event retry (after the cooldown, see RateLimitCooldown).
+		if errors.Is(err, bridgegithub.ErrPRLabelsLocked) || errors.As(err, new(*bridgegithub.PRLabelCooldownError)) {
+			p.logger.Debug("PR label update deferred",
+				"owner", owner, "repo", repo, "pr", prNumber, "aggregate", string(agg), "reason", err.Error())
 			return err
 		}
 		p.logger.Warn("PR label update failed",
@@ -1503,7 +1991,7 @@ func (p *Processor) filterPRs(ctx context.Context, owner, repo, ns, name, revisi
 			// Verified as this Kustomization's removal at this head earlier
 			// (the ✅ "being removed" report): stay attributed, so a later
 			// failure — a finalizer that can't clean up — replaces that ✅.
-			if last, ok := p.dedupe.LastPROutcome(ns, name, pr.Number, pr.HeadSHA); ok && last == outcomeRecordSelfRemoval {
+			if last, ok := p.dedupe.LastPROutcome(ns, name, pr.Number, pr.AdmissionKey()); ok && last == outcomeRecordSelfRemoval {
 				matched = true
 			}
 		}
@@ -1572,6 +2060,16 @@ func (p *Processor) filterPRs(ctx context.Context, owner, repo, ns, name, revisi
 				"pr", pr.Number, "kustomization", ns+"/"+name)
 		}
 		if definitive && inventoryTrusted {
+			// Only the PR's current visit cleans up: this event's attribution can
+			// be overtaken by a push (or a return to this head) whose own events
+			// already delivered here, and removing that comment would erase the
+			// current verdict, which nothing re-posts while its head stays
+			// deduped. Unreadable, the cleanup waits for a later event.
+			if obsolete, verr := p.visitObsolete(owner, repo, pr); verr != nil || obsolete {
+				p.logger.Info("de-scope cleanup skipped: the PR's head visit is unreadable or no longer this event's",
+					"pr", pr.Number, "head_sha", pr.HeadSHA, "kustomization", ns+"/"+name, "unreadable", verr != nil)
+				continue
+			}
 			if rerr := p.commenter.RemoveComment(ctx, owner, repo, ns, name, pr.Number); rerr != nil {
 				p.logger.Warn("stale comment cleanup failed for de-scoped PR",
 					"pr", pr.Number, "kustomization", ns+"/"+name, "error", rerr.Error())
@@ -1613,6 +2111,15 @@ func (p *Processor) filterPRs(ctx context.Context, owner, repo, ns, name, revisi
 //
 // A PR that never touched this scope has no roster entry and no outcome, and
 // costs two reads.
+//
+// The roster is shared by all of the PR's heads, so only the PR's current
+// visit may de-scope: a delayed event of a head the PR has left (or of an
+// earlier visit to its head) would otherwise drop a Kustomization the current
+// visit still carries, and its other scopes could turn the PR flux-success
+// before that one reports. The visit is checked before the marker is written,
+// and again after the label write; when the PR moved on in between (the check
+// and the write aren't atomic), the roster entry the marker replaced is put
+// back.
 func (p *Processor) descopeLabel(ctx context.Context, owner, repo string, pr bridgegithub.PRInfo, scope string) {
 	listed, descoping, err := p.dedupe.ReadPRScopeState(owner, repo, pr.Number, scope)
 	if err != nil {
@@ -1621,24 +2128,59 @@ func (p *Processor) descopeLabel(ctx context.Context, owner, repo string, pr bri
 		return
 	}
 	if !listed && !descoping {
-		if _, ok := p.dedupe.ScopeOutcomes(owner, repo, pr.Number, pr.HeadSHA)[scope]; !ok {
+		if _, ok := p.dedupe.ScopeOutcomes(owner, repo, pr.Number, pr.AdmissionKey())[scope]; !ok {
 			return
 		}
 	}
+	if obsolete, err := p.visitObsolete(owner, repo, pr); err != nil {
+		p.logger.Warn("de-scope label update deferred: PR head visit unreadable",
+			"pr", pr.Number, "kustomization", scope, "error", err.Error())
+		return
+	} else if obsolete {
+		p.logger.Info("de-scope skipped: the PR moved to another head or visit since this event's analysis started",
+			"pr", pr.Number, "head_sha", pr.HeadSHA, "kustomization", scope)
+		return
+	}
 	if !descoping {
-		if err := p.dedupe.MarkPRScopeDescoping(owner, repo, pr.Number, scope, labelStateTTL); err != nil {
+		if err := p.dedupe.MarkPRScopeDescoping(owner, repo, pr.Number, scope, p.scopeOutcomeTTL()); err != nil {
 			p.logger.Warn("de-scope label update deferred: could not record the pending de-scope",
 				"pr", pr.Number, "kustomization", scope, "error", err.Error())
 			return
 		}
 	}
-	if _, err := p.dedupe.RemoveScopeOutcome(owner, repo, pr.Number, pr.HeadSHA, scope); err != nil {
+	if _, err := p.dedupe.RemoveScopeOutcome(owner, repo, pr.Number, pr.AdmissionKey(), scope); err != nil {
 		p.logger.Warn("de-scope label update deferred: could not remove the scope's outcome",
 			"pr", pr.Number, "kustomization", scope, "error", err.Error())
 		return // the marker stays for the next event's retry
 	}
-	if err := p.applyPRLabel(ctx, owner, repo, pr.Number, pr.HeadSHA, bridgegithub.OutcomeNone); err != nil {
-		return // logged inside; the marker stays for the next event's retry
+	if err := p.applyPRLabel(ctx, owner, repo, pr, bridgegithub.OutcomeNone); err != nil {
+		if listed && (errors.Is(err, errVisitObsolete) || errors.Is(err, bridgegithub.ErrPRHeadMoved)) {
+			// The PR moved on while this de-scope ran: list the scope again, so
+			// the current visit keeps waiting for it. If that visit doesn't
+			// carry it either, its own events de-scope it. (A scope that wasn't
+			// listed keeps the marker, which readers treat like no entry.)
+			p.dedupe.AddPRScope(owner, repo, pr.Number, scope, p.scopeOutcomeTTL())
+		}
+		return // logged inside; otherwise the marker stays for the next event's retry
+	}
+	// Checked again before the entry goes for good: the PR may have moved
+	// during the label write. Unreadable, the marker stays for the retry.
+	if obsolete, err := p.visitObsolete(owner, repo, pr); err != nil {
+		p.logger.Warn("de-scope not completed: PR head visit unreadable",
+			"pr", pr.Number, "kustomization", scope, "error", err.Error())
+		return
+	} else if obsolete {
+		if listed {
+			p.dedupe.AddPRScope(owner, repo, pr.Number, scope, p.scopeOutcomeTTL())
+		}
+		return
+	}
+	// The head no longer carries the scope, so a return to it doesn't either.
+	// Dropped before the marker, which retries it if this fails.
+	if err := p.dedupe.RemoveHeadScope(owner, repo, pr.Number, pr.HeadSHA, scope); err != nil {
+		p.logger.Warn("de-scope not completed: could not drop the scope from its head's set",
+			"pr", pr.Number, "kustomization", scope, "error", err.Error())
+		return
 	}
 	p.dedupe.RemovePRScope(owner, repo, pr.Number, scope)
 }

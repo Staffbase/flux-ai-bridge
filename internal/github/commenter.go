@@ -579,7 +579,10 @@ func RateLimitCooldown(err error) time.Duration {
 	var d time.Duration
 	var rateLimitErr *gh.RateLimitError
 	var abuseLimitErr *gh.AbuseRateLimitError
+	var labelCooldownErr *PRLabelCooldownError
 	switch {
+	case errors.As(err, &labelCooldownErr):
+		d = labelCooldownErr.Remaining
 	case errors.As(err, &abuseLimitErr):
 		if abuseLimitErr.RetryAfter != nil {
 			d = *abuseLimitErr.RetryAfter
@@ -618,6 +621,19 @@ type PRInfo struct {
 	// can be diffed against the head version. Empty when the API didn't
 	// surface a base.
 	BaseSHA string
+	// Epoch tells apart visits to the same head: the processor sets it when
+	// the PR returns to a head it had left (a force-push back), so that visit
+	// is analysed afresh. Empty for a head's first visit. Not cached.
+	Epoch string `json:"-"`
+}
+
+// AdmissionKey is the head identity the dedupe records of this PR are keyed
+// by: the head SHA, plus the epoch when the PR returned to the head.
+func (pr PRInfo) AdmissionKey() string {
+	if pr.Epoch == "" {
+		return pr.HeadSHA
+	}
+	return pr.HeadSHA + "@" + pr.Epoch
 }
 
 // defaultParentWalkDepth caps the parent chain when no override is set.
@@ -1724,6 +1740,23 @@ const (
 // event reconciles the labels again.
 var ErrPRLabelsLocked = errors.New("PR labels are being reconciled by another replica")
 
+// ErrPRHeadMoved reports that SetPRLabels wrote nothing because the PR's live
+// head is no longer the commit the outcome was computed for: the PR lookup
+// behind it was cached, and a push or force-push moved the head since. The
+// outcome describes a commit the PR doesn't carry, so there is nothing to
+// retry; the current head's own events label it.
+var ErrPRHeadMoved = errors.New("PR head moved past the analysed commit")
+
+// PRLabelCooldownError reports that SetPRLabels wrote nothing because an
+// earlier label reconcile for the PR hit a GitHub rate limit whose cooldown
+// hasn't ended. RateLimitCooldown reads Remaining from it, so a caller backs
+// off as it would for the rate limit itself.
+type PRLabelCooldownError struct{ Remaining time.Duration }
+
+func (e *PRLabelCooldownError) Error() string {
+	return fmt.Sprintf("PR labels cooling down after a GitHub rate limit (%s left)", e.Remaining.Round(time.Second))
+}
+
 // Outcome is the bridge's classification of a Kustomization analysis.
 // Mirrors the marker emoji vocabulary in processor.buildKstatusBody
 // (✅ / ❌ / ⚠️) but as an enum the GitHub layer can switch on without
@@ -1797,6 +1830,21 @@ const (
 // the record can't be dropped before the first label write.
 // The in-memory backend serves one replica and grants the lock at once.
 //
+// Before it changes a label, it reads the PR's live head: the head SHA the
+// caller passes comes from the cached PR lookup (up to PRsForCommitTTL old),
+// so after a push or force-push an analysis of the old head could otherwise
+// overwrite the labels of the head the PR now carries. When they differ,
+// nothing is written and ErrPRHeadMoved is returned. The read runs only when a
+// write is due (an unchanged outcome returns before it), and an empty head on
+// either side skips the check.
+//
+// A GitHub rate limit on any of these calls starts a per-PR label cooldown
+// (`pr-outcome:<owner>/<repo>/<pr>:cooldown`, for RateLimitCooldown of the
+// error) in the same cache, so it holds across replicas. Until it ends, a call
+// that would write returns a PRLabelCooldownError without any GitHub traffic.
+// Every caller is covered, the re-assert of a skipped head included, so an
+// event can't retry the labels before GitHub's Retry-After.
+//
 // Any other API error is returned to the caller. The caller (processor)
 // treats label failures as non-fatal — the comment has already been
 // posted at that point, so a label hiccup shouldn't tank the pipeline.
@@ -1804,7 +1852,7 @@ const (
 // Permissions: requires GitHub App `Issues: Read & Write` (PRs are
 // issues for the label API). This is the same permission the comment
 // surface already needs.
-func (c *Commenter) SetPRLabels(ctx context.Context, owner, repo string, prNumber int, headSHA string, outcome Outcome) error {
+func (c *Commenter) SetPRLabels(ctx context.Context, owner, repo string, prNumber int, headSHA string, outcome Outcome) (err error) {
 	mu := c.lockForPRLabels(owner, repo, prNumber)
 	mu.Lock()
 	defer mu.Unlock()
@@ -1815,6 +1863,11 @@ func (c *Commenter) SetPRLabels(ctx context.Context, owner, repo string, prNumbe
 	if hit && string(cached) == record {
 		metrics.FetchCacheHits.WithLabelValues("pr_outcome").Inc()
 		return nil
+	}
+
+	cooldownKey := prLabelCooldownKey(owner, repo, prNumber)
+	if cerr := c.labelCooldown(ctx, cooldownKey); cerr != nil {
+		return cerr
 	}
 
 	// The mutex above serializes this replica only. The label lock serializes
@@ -1834,12 +1887,23 @@ func (c *Commenter) SetPRLabels(ctx context.Context, owner, repo string, prNumbe
 		return ErrPRLabelsLocked
 	default:
 		defer release()
+		// Registered after release, so it runs first: a rate limit's cooldown
+		// is stored before another replica can take the lock and call GitHub.
+		cooldownCtx := ctx // ctx gets a deadline below; the cooldown write must outlive it
+		defer func() {
+			if d := RateLimitCooldown(err); d > 0 && !errors.As(err, new(*PRLabelCooldownError)) {
+				c.cache.Put(cooldownCtx, cooldownKey, []byte(time.Now().Add(d).Format(time.RFC3339Nano)), d)
+			}
+		}()
 		// Re-read under the lock: the replica that held it may have just
-		// written this very outcome.
+		// written this very outcome, or started a cooldown.
 		cached, hit = c.cache.Get(ctx, cacheKey)
 		if hit && string(cached) == record {
 			metrics.FetchCacheHits.WithLabelValues("pr_outcome").Inc()
 			return nil
+		}
+		if cerr := c.labelCooldown(ctx, cooldownKey); cerr != nil {
+			return cerr
 		}
 	}
 	// Keep the writes inside the lock's TTL, so the lock can't lapse while
@@ -1847,6 +1911,16 @@ func (c *Commenter) SetPRLabels(ctx context.Context, owner, repo string, prNumbe
 	ctx, cancel := context.WithDeadline(ctx, lockDeadline)
 	defer cancel()
 	metrics.FetchCacheMisses.WithLabelValues("pr_outcome").Inc()
+
+	if headSHA != "" {
+		live, err := c.LivePRHead(ctx, owner, repo, prNumber)
+		if err != nil {
+			return fmt.Errorf("read PR head before the label write: %w", err)
+		}
+		if live != "" && !strings.EqualFold(live, headSHA) {
+			return fmt.Errorf("%w: labels computed for %s, PR head is %s", ErrPRHeadMoved, headSHA, live)
+		}
+	}
 
 	var add, remove []string
 	switch outcome {
@@ -2029,6 +2103,37 @@ const prLabelLockTTL = 30 * time.Second
 // replicas, next to the PR's outcome record.
 func prLabelLockKey(owner, repo string, prNumber int) string {
 	return prOutcomeCacheKey(owner, repo, prNumber) + ":lock"
+}
+
+// LivePRHead reads the PR's current head SHA from GitHub, uncached: the PR
+// lookup behind PRInfo.HeadSHA is cached and can name a head the PR has left.
+// Empty when GitHub returns no head.
+func (c *Commenter) LivePRHead(ctx context.Context, owner, repo string, prNumber int) (string, error) {
+	pr, resp, err := c.client.PullRequests.Get(ctx, owner, repo, prNumber)
+	recordRateLimit(resp, err)
+	if err != nil {
+		return "", err
+	}
+	return pr.GetHead().GetSHA(), nil
+}
+
+// prLabelCooldownKey holds the end of a PR's label cooldown after a GitHub
+// rate limit (see SetPRLabels).
+func prLabelCooldownKey(owner, repo string, prNumber int) string {
+	return prOutcomeCacheKey(owner, repo, prNumber) + ":cooldown"
+}
+
+// labelCooldown returns a PRLabelCooldownError while the cooldown stored under
+// key runs, nil otherwise.
+func (c *Commenter) labelCooldown(ctx context.Context, key string) error {
+	until, cooling := c.cache.Get(ctx, key)
+	if !cooling {
+		return nil
+	}
+	if t, err := time.Parse(time.RFC3339Nano, string(until)); err == nil && time.Now().Before(t) {
+		return &PRLabelCooldownError{Remaining: time.Until(t)}
+	}
+	return nil
 }
 
 // prOutcomeCacheKey is the cache key for "the outcome this bridge last

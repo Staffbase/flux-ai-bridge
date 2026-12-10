@@ -85,9 +85,24 @@ func serveAppIdentity(mux *http.ServeMux) {
 	})
 }
 
+// servePRWithoutHead answers SetPRLabels' live-head read for PR 42 with a PR
+// that carries no head, which skips the head check, unless the test serves
+// that path itself.
+func servePRWithoutHead(mux *http.ServeMux) {
+	const path = "/api/v3/repos/owner/repo/pulls/42"
+	if _, pattern := mux.Handler(httptest.NewRequest(http.MethodGet, path, nil)); pattern != "" {
+		return
+	}
+	mux.HandleFunc(path, func(w http.ResponseWriter, _ *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		_ = json.NewEncoder(w).Encode(map[string]any{"number": 42, "state": "open"})
+	})
+}
+
 func newCommenter(t *testing.T, mux *http.ServeMux) *bridgegithub.Commenter {
 	t.Helper()
 	serveAppIdentity(mux)
+	servePRWithoutHead(mux)
 	// ghinstallation's transport refreshes installation tokens by POSTing
 	// to /app/installations/<id>/access_tokens against the BaseURL we set
 	// on the AuthConfig. The mock-github tests don't care about the token
@@ -1484,6 +1499,7 @@ func TestNewCommenter_AppMissingInstallationID(t *testing.T) {
 func newCommenterWithOptions(t *testing.T, mux *http.ServeMux, opts bridgegithub.Options) *bridgegithub.Commenter {
 	t.Helper()
 	serveAppIdentity(mux)
+	servePRWithoutHead(mux)
 	mux.HandleFunc("/api/v3/app/installations/67890/access_tokens", func(w http.ResponseWriter, _ *http.Request) {
 		w.Header().Set("Content-Type", "application/json")
 		w.WriteHeader(http.StatusCreated)

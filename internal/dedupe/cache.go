@@ -46,7 +46,9 @@ package dedupe
 import (
 	"log/slog"
 	"strconv"
+	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	lru "github.com/hashicorp/golang-lru/v2"
@@ -109,6 +111,14 @@ type Cache struct {
 	// means an extra re-eval, never a correctness issue. nil for the
 	// Redis-backed Cache (counted via INCR) and the disabled Cache.
 	reevals *lru.Cache[Key, int]
+	// visits holds, per PR, the head visit the bridge last recorded ("head|
+	// epoch", see PRHeadEpoch). Its own LRU, so the per-head label state can't
+	// evict it: a lost visit makes a return to an earlier head look like that
+	// head's first visit, whose admission marks may still be held. nil for
+	// the Redis-backed Cache (a HASH) and the disabled Cache.
+	visits *lru.Cache[string, string]
+	// lostVisits counts visits the visits LRU evicted; see FirstVisitEpoch.
+	lostVisits atomic.Uint64
 	// cooldowns holds, per admission mark, the time an ExpirePR cooldown lapses
 	// — the in-memory stand-in for a Redis key expiry. nil for the Redis-backed
 	// Cache (EXPIRE) and the disabled Cache.
@@ -147,7 +157,9 @@ func New(ttl time.Duration, capacity int) *Cache {
 	labels, _ := lru.New[string, map[string]string](capacity)
 	reevals, _ := lru.New[Key, int](capacity)
 	cooldowns, _ := lru.New[Key, time.Time](capacity)
-	return &Cache{s: expirable.NewLRU[Key, time.Time](capacity, nil, ttl), outcomes: outcomes, labels: labels, reevals: reevals, cooldowns: cooldowns}
+	c := &Cache{s: expirable.NewLRU[Key, time.Time](capacity, nil, ttl), outcomes: outcomes, labels: labels, reevals: reevals, cooldowns: cooldowns}
+	c.visits = c.newVisits(capacity)
+	return c
 }
 
 // NewNoExpiry constructs a Cache whose entries never expire. Eviction is
@@ -165,7 +177,15 @@ func NewNoExpiry(capacity int) *Cache {
 	labels, _ := lru.New[string, map[string]string](capacity)
 	reevals, _ := lru.New[Key, int](capacity)
 	cooldowns, _ := lru.New[Key, time.Time](capacity)
-	return &Cache{s: c, outcomes: outcomes, labels: labels, reevals: reevals, cooldowns: cooldowns}
+	cache := &Cache{s: c, outcomes: outcomes, labels: labels, reevals: reevals, cooldowns: cooldowns}
+	cache.visits = cache.newVisits(capacity)
+	return cache
+}
+
+// newVisits builds the in-memory visits LRU, counting its evictions.
+func (c *Cache) newVisits(capacity int) *lru.Cache[string, string] {
+	visits, _ := lru.NewWithEvict(capacity, func(string, string) { c.lostVisits.Add(1) })
+	return visits
 }
 
 // WithMaxTTL sets the backstop expiry for Redis-backed records written with
@@ -452,6 +472,33 @@ func (c *Cache) PutScopeOutcome(owner, repo string, pr int, headSHA, scope, outc
 	c.labels.Add(key, next)
 }
 
+// TouchScopeOutcomes renews the expiry of a PR-head's scope→outcome map
+// without writing a value, so a head whose events keep being skipped keeps the
+// outcomes its label is re-asserted from, and a concurrent delivery's newer
+// outcome is never overwritten. A missing map stays missing. Best-effort; in
+// memory it marks the map as recently used, so the LRU keeps it.
+func (c *Cache) TouchScopeOutcomes(owner, repo string, pr int, headSHA string, ttl time.Duration) {
+	if c == nil || c.s == nil {
+		return
+	}
+	key := labelStateKey(owner, repo, pr, headSHA)
+	if r, ok := c.s.(*redisStore); ok {
+		r.expireLabelState(key, ttl)
+		return
+	}
+	c.touchLabelState(key)
+}
+
+// touchLabelState marks an in-memory label-state entry as recently used, so
+// the LRU evicts entries no event needs before it.
+func (c *Cache) touchLabelState(key string) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if c.labels != nil {
+		c.labels.Get(key)
+	}
+}
+
 // RemoveScopeOutcome drops a Kustomization scope from a PR-head's map (used when
 // a PR no longer touches that Kustomization). Returns true if the scope was
 // present, and the backend error, so a de-scope whose outcome stays can be
@@ -522,6 +569,156 @@ func rosterKey(owner, repo string, pr int) string {
 	return owner + "/" + repo + ":pr" + strconv.Itoa(pr) + ":roster"
 }
 
+// headScopesHead is the label-state "head" under which a PR head's expected
+// Kustomizations are kept (see AddHeadScope). Head SHAs carry no ':', so it
+// can't collide with a visit's scope outcomes.
+func headScopesHead(head string) string {
+	return "expect:" + strings.ToLower(head)
+}
+
+// headScopeRetired marks a Kustomization the head retired (it reported its
+// own removal there): kept, so a backfill can't add it again, but not read as
+// expected.
+const headScopeRetired = "retired"
+
+// AddHeadScope records that `scope` belongs to the PR head `head`: it
+// reported on a visit to the head. Unlike a visit's scope outcomes, the set
+// is per head and carried across visits, until the head de-scopes
+// (RemoveHeadScope) or retires (RetireHeadScope) the scope, so a return to the
+// head knows every Kustomization it carries even when its last visit ended
+// before all of them reported. A report replaces a retirement: the
+// Kustomization is there after all. ttl bounds the Redis record, refreshed on
+// each call. The error is the backend's, so a delivery whose scope wasn't
+// recorded can be retried.
+func (c *Cache) AddHeadScope(owner, repo string, pr int, head, scope string, ttl time.Duration) error {
+	return c.setHeadScope(owner, repo, pr, head, scope, rosterListed, false, ttl)
+}
+
+// WriteHeadScopes writes several entries of the head's set at once: scope →
+// retired (see RetireHeadScope), for a set rebuilt from recorded outcomes
+// rather than from reports. With onlyIfAbsent, entries already there are
+// left as they are (a report or retirement since is newer); without, all of
+// them land in one write or none do, for filling a set that has none yet. The
+// error is the backend's.
+func (c *Cache) WriteHeadScopes(owner, repo string, pr int, head string, entries map[string]bool, onlyIfAbsent bool, ttl time.Duration) error {
+	if c == nil || c.s == nil || len(entries) == 0 {
+		return nil
+	}
+	fields := make(map[string]string, len(entries))
+	for scope, retired := range entries {
+		fields[scope] = rosterListed
+		if retired {
+			fields[scope] = headScopeRetired
+		}
+	}
+	key := labelStateKey(owner, repo, pr, headScopesHead(head))
+	if r, ok := c.s.(*redisStore); ok {
+		return r.hsetFields(key, fields, onlyIfAbsent, ttl)
+	}
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if c.labels == nil {
+		return nil
+	}
+	prev, _ := c.labels.Get(key)
+	next := make(map[string]string, len(prev)+len(fields))
+	for k, v := range prev {
+		next[k] = v
+	}
+	for f, v := range fields {
+		if _, present := next[f]; !present || !onlyIfAbsent {
+			next[f] = v
+		}
+	}
+	c.labels.Add(key, next)
+	return nil
+}
+
+// RetireHeadScope records that the head retired `scope`: the Kustomization
+// reported its own removal there, so a return to the head doesn't wait for
+// it. The error is the backend's.
+func (c *Cache) RetireHeadScope(owner, repo string, pr int, head, scope string, ttl time.Duration) error {
+	return c.setHeadScope(owner, repo, pr, head, scope, headScopeRetired, false, ttl)
+}
+
+func (c *Cache) setHeadScope(owner, repo string, pr int, head, scope, value string, onlyIfAbsent bool, ttl time.Duration) error {
+	if c == nil || c.s == nil {
+		return nil
+	}
+	key := labelStateKey(owner, repo, pr, headScopesHead(head))
+	if r, ok := c.s.(*redisStore); ok {
+		return r.hsetFields(key, map[string]string{scope: value}, onlyIfAbsent, ttl)
+	}
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if c.labels == nil {
+		return nil
+	}
+	prev, _ := c.labels.Get(key)
+	if _, present := prev[scope]; present && onlyIfAbsent {
+		return nil
+	}
+	next := make(map[string]string, len(prev)+1)
+	for k, v := range prev {
+		next[k] = v
+	}
+	next[scope] = value
+	c.labels.Add(key, next)
+	return nil
+}
+
+// RemoveHeadScope drops `scope` from the head's set (the head de-scoped it),
+// with the backend error.
+func (c *Cache) RemoveHeadScope(owner, repo string, pr int, head, scope string) error {
+	_, err := c.RemoveScopeOutcome(owner, repo, pr, headScopesHead(head), scope)
+	return err
+}
+
+// ReadHeadScopes returns the head's set: scope → retired (see
+// RetireHeadScope); empty when the head has none. The error is the backend's:
+// a return to the head that can't read it can't tell which Kustomizations its
+// flux-success must wait for.
+func (c *Cache) ReadHeadScopes(owner, repo string, pr int, head string) (map[string]bool, error) {
+	m, err := c.readLabelState(labelStateKey(owner, repo, pr, headScopesHead(head)))
+	if err != nil {
+		return nil, err
+	}
+	out := make(map[string]bool, len(m))
+	for scope, v := range m {
+		out[scope] = v == headScopeRetired
+	}
+	return out, nil
+}
+
+// TouchHeadScopes renews the expiry of a head's set without changing it, so
+// it lives as long as the head's outcomes and the PR roster that skipped
+// events renew: an expired set would be rebuilt from the outcomes of the
+// head's current visit only. Best-effort; in memory it marks the set as
+// recently used.
+func (c *Cache) TouchHeadScopes(owner, repo string, pr int, head string, ttl time.Duration) {
+	if c == nil || c.s == nil {
+		return
+	}
+	key := labelStateKey(owner, repo, pr, headScopesHead(head))
+	if r, ok := c.s.(*redisStore); ok {
+		r.expireLabelState(key, ttl)
+		return
+	}
+	c.touchLabelState(key)
+}
+
+// ReadScopeOutcomes is ScopeOutcomes with the backend read error, for a
+// caller that must not mistake an unreadable map for an empty one.
+func (c *Cache) ReadScopeOutcomes(owner, repo string, pr int, headSHA string) (map[string]string, error) {
+	return c.readLabelState(labelStateKey(owner, repo, pr, headSHA))
+}
+
+// ListPRScope is AddPRScope with the backend error, for a caller that must not
+// go on when the scope didn't land on the roster.
+func (c *Cache) ListPRScope(owner, repo string, pr int, scope string, ttl time.Duration) error {
+	return c.setPRScope(owner, repo, pr, scope, rosterListed, ttl)
+}
+
 // Roster entry values. A listed scope is one the PR is attributed to. A
 // descoping scope is one whose de-scope has not finished: the PR no longer
 // touches it, but the label rewrite that drops it from the aggregate hasn't
@@ -542,6 +739,130 @@ func (c *Cache) AddPRScope(owner, repo string, pr int, scope string, ttl time.Du
 		slog.Default().Warn("dedupe: redis HSET label-state failed (best-effort)",
 			"key", rosterKey(owner, repo, pr), "scope", scope, "error", err.Error())
 	}
+}
+
+// headEpochKey holds the PR head the bridge last confirmed as live, and the
+// epoch of that visit (see PRHeadEpoch).
+func headEpochKey(owner, repo string, pr int) string {
+	return owner + "/" + repo + ":pr" + strconv.Itoa(pr) + ":head"
+}
+
+// PRHeadEpoch returns the PR head the bridge last confirmed as live and that
+// visit's epoch; ok is false when none is recorded. The epoch tells apart
+// visits to the same head, so a PR that returns to a head it had left (a
+// force-push back) has that visit analysed afresh. The error is the backend's,
+// so the caller can fail closed.
+func (c *Cache) PRHeadEpoch(owner, repo string, pr int) (head, epoch string, ok bool, err error) {
+	if c == nil || c.s == nil {
+		return "", "", false, nil
+	}
+	key := headEpochKey(owner, repo, pr)
+	var m map[string]string
+	if r, isRedis := c.s.(*redisStore); isRedis {
+		if m, err = r.hgetall(key); err != nil {
+			// The visit gates admission like the admission write does, so a
+			// failed read marks the backend unhealthy for Available too.
+			r.lastFailure.Store(time.Now().UnixNano())
+			return "", "", false, err
+		}
+	} else {
+		c.mu.Lock()
+		if c.visits != nil {
+			if v, found := c.visits.Get(key); found {
+				m = map[string]string{"v": v}
+			}
+		}
+		c.mu.Unlock()
+	}
+	v, ok := m["v"]
+	if !ok {
+		return "", "", false, nil
+	}
+	head, epoch, _ = strings.Cut(v, "|")
+	return head, epoch, true, nil
+}
+
+// FirstVisitEpoch is the epoch of a head visit for a PR without a recorded
+// visit. Such a PR may also be one whose visit was lost, and a return to an
+// earlier head must not reuse the records of that head's earlier visit.
+//
+// With Redis it is "": a head's first visit keeps the plain head key, so the
+// records written before head visits existed stay valid across an upgrade, and
+// a recorded visit outlives every record keyed by it (its TTL is renewed past
+// theirs). In memory, a visit can be evicted while records keyed by it are
+// still held (they live in other LRUs), so after the first eviction the
+// epoch names the eviction count: a first visit then differs from every visit
+// recorded before the eviction, and the head is analysed afresh. Nothing
+// predates the in-memory store, which starts empty on every restart.
+func (c *Cache) FirstVisitEpoch() string {
+	if c == nil || c.visits == nil {
+		return ""
+	}
+	if n := c.lostVisits.Load(); n > 0 {
+		return "lost" + strconv.FormatUint(n, 10)
+	}
+	return ""
+}
+
+// SetPRHeadEpoch records head as the PR's live head, visited in epoch. The
+// error is the backend's: a visit that isn't recorded would let a later return
+// to the previous head look like the same visit, so the caller must not
+// analyse under it.
+//
+// In Redis the record's expiry is only ever extended to ttl, never shortened:
+// records written under longer settings (a lowered DEDUPE_PR_REEVAL_TTL) are
+// still keyed by visits it holds.
+func (c *Cache) SetPRHeadEpoch(owner, repo string, pr int, head, epoch string, ttl time.Duration) error {
+	if c == nil || c.s == nil {
+		return nil
+	}
+	key := headEpochKey(owner, repo, pr)
+	if r, ok := c.s.(*redisStore); ok {
+		return r.hset(key, "v", head+"|"+epoch, ttl)
+	}
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if c.visits != nil {
+		c.visits.Add(key, head+"|"+epoch)
+	}
+	return nil
+}
+
+// TouchPRHeadEpoch renews the PR's recorded visit without changing it, so it
+// outlives the records keyed by it (admission marks, outcome records, scope
+// outcomes) that later events write. Like SetPRHeadEpoch it never shortens
+// the expiry. Best-effort; in memory it marks the visit as recently used.
+func (c *Cache) TouchPRHeadEpoch(owner, repo string, pr int, ttl time.Duration) {
+	if c == nil || c.s == nil {
+		return
+	}
+	key := headEpochKey(owner, repo, pr)
+	if r, ok := c.s.(*redisStore); ok {
+		r.expireLabelState(key, ttl)
+		return
+	}
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if c.visits != nil {
+		c.visits.Get(key)
+	}
+}
+
+// TouchPRScopes renews the expiry of a PR's roster without changing it, pending
+// de-scope markers included, so the roster lives as long as the head outcomes
+// a skipped head's label is re-asserted from: an expired roster reads as
+// empty, which would let a partial head look complete. Best-effort; in memory
+// it marks the roster as recently used, so the LRU keeps it.
+func (c *Cache) TouchPRScopes(owner, repo string, pr int, ttl time.Duration) {
+	if c == nil || c.s == nil {
+		return
+	}
+	key := rosterKey(owner, repo, pr)
+	if r, ok := c.s.(*redisStore); ok {
+		r.expireLabelState(key, ttl)
+		return
+	}
+	c.touchLabelState(key)
 }
 
 // MarkPRScopeDescoping records that `scope` is being de-scoped from the PR: it
@@ -661,10 +982,15 @@ func (c *Cache) ReadPRScopeState(owner, repo string, pr int, scope string) (list
 
 // readRoster returns a copy of the PR roster hash: scope → entry value.
 func (c *Cache) readRoster(owner, repo string, pr int) (map[string]string, error) {
+	return c.readLabelState(rosterKey(owner, repo, pr))
+}
+
+// readLabelState returns a copy of a label-state map, with the backend read
+// error.
+func (c *Cache) readLabelState(key string) (map[string]string, error) {
 	if c == nil || c.s == nil {
 		return nil, nil
 	}
-	key := rosterKey(owner, repo, pr)
 	if r, ok := c.s.(*redisStore); ok {
 		return r.hgetall(key)
 	}

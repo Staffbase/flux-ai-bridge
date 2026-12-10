@@ -17,7 +17,9 @@ package processor
 import (
 	"context"
 	"errors"
+	"fmt"
 	"log/slog"
+	"maps"
 	"net/http"
 	"net/http/httptest"
 	"slices"
@@ -331,7 +333,7 @@ func TestReconcileLabels_UnreadableRosterHoldsSuccess(t *testing.T) {
 	commenterMock := &fakeCommenter{}
 	proc := New(&config.Config{PRLabelEnabled: true}, nil, nil, nil, commenterMock, nil, cache, slog.Default())
 
-	if err := proc.reconcileLabels(context.Background(), "o", "r", "ns/fast", "h1", 42, bridgegithub.OutcomeSuccess); err == nil {
+	if err := proc.reconcileLabels(context.Background(), "o", "r", "ns/fast", bridgegithub.PRInfo{Number: 42, HeadSHA: "h1"}, bridgegithub.OutcomeSuccess); err == nil {
 		t.Fatal("reconcileLabels must return the roster error so a later event retries the label")
 	}
 	calls := commenterMock.labelCalls
@@ -443,6 +445,8 @@ func TestProcess_DeScope_FailedOutcomeRemovalKeepsMarker(t *testing.T) {
 			outcomes := "p:label:owner/repo:pr42:" + head
 			cache.AddPRScope(owner, repo, pr, "default/apps", time.Hour)
 			cache.AddPRScope(owner, repo, pr, "default/other", time.Hour)
+			// The visit is recorded: its start would read the broken outcomes.
+			_ = cache.SetPRHeadEpoch(owner, repo, pr, head, "", 0)
 			// A per-head outcome key of the wrong type makes HDEL fail (WRONGTYPE).
 			if err := mr.Set(outcomes, "not-a-hash"); err != nil {
 				t.Fatalf("seed outcome key: %v", err)
@@ -465,6 +469,9 @@ func TestProcess_DeScope_FailedOutcomeRemovalKeepsMarker(t *testing.T) {
 
 			mr.Del(outcomes)
 			fc.prHeadSHA = retryHead
+			// Outcomes for a head exist only once the bridge has seen it as the
+			// PR's head (a head change clears them): record that first.
+			_ = cache.SetPRHeadEpoch(owner, repo, pr, retryHead, "", 0)
 			cache.PutScopeOutcome(owner, repo, pr, retryHead, "default/apps", string(bridgegithub.OutcomeSuccess), time.Hour)
 			cache.PutScopeOutcome(owner, repo, pr, retryHead, "default/other", string(bridgegithub.OutcomeFailure), time.Hour)
 			before := len(fc.labelCalls)
@@ -562,5 +569,366 @@ func TestProcess_SelfRemovalLabelCooldownSurvivesNormalDelivery(t *testing.T) {
 	}
 	if got := mr.TTL("p:flux-system:legacy-crds:pr42:head42"); got != retryAfter {
 		t.Fatalf("PR 42 mark TTL after its rate-limited label = %s, want the %s Retry-After", got, retryAfter)
+	}
+}
+
+// labelStateKeyTTL returns the TTL of PR 42's scope→outcome map for head h1.
+func labelStateKeyTTL(t *testing.T, mr *miniredis.Miniredis) time.Duration {
+	t.Helper()
+	const key = "p:label:owner/repo:pr42:h1"
+	if !mr.Exists(key) {
+		t.Fatalf("no scope outcomes stored under %s; keys: %v", key, mr.Keys())
+	}
+	return mr.TTL(key)
+}
+
+// A skipped head's label is re-asserted from its scope outcomes, so they must
+// outlive the admission mark that keeps it skipped. With re-eval off the mark
+// lives until the persistence backstop; outcomes kept only labelStateTTL would
+// leave a PR that returns to the head later with nothing to re-assert from,
+// and the head is never re-analysed.
+func TestProcess_ScopeOutcomesLiveAsLongAsTheAdmissionMark(t *testing.T) {
+	cache, mr := newRedisDedupe(t)
+	cache.WithMaxTTL(720 * time.Hour)
+	mcpMock := &fakeMCPClient{
+		data:      []byte(kustomizationOneInventoryEntry),
+		resources: map[string][]byte{"v1|ConfigMap|any|default": []byte(healthyConfigMapYAML)},
+	}
+	commenterMock := &fakeCommenter{prNumber: 42, prState: "open", prHeadSHA: "h1"}
+	cfg := &config.Config{
+		GitHubRepo: "owner/repo", LLMProvider: "none", PRLabelEnabled: true,
+		ReadinessPollInterval: time.Millisecond, ReadinessPollTimeout: 10 * time.Millisecond,
+	}
+	proc := New(cfg, mcpMock, readiness.NewChecker(mcpMock), nil, commenterMock, nil, cache, slog.Default())
+	event := eventv1.Event{InvolvedObject: corev1.ObjectReference{Kind: "Kustomization", Name: "apps", Namespace: "default"}}
+	if err := proc.Process(context.Background(), event, "srcrev"); err != nil {
+		t.Fatalf("Process: %v", err)
+	}
+	if got := labelStateKeyTTL(t, mr); got != 720*time.Hour {
+		t.Fatalf("scope outcomes TTL with re-eval off = %s, want the 720h backstop the admission mark has", got)
+	}
+	if got := mr.TTL("p:label:owner/repo:pr42:roster"); got != 720*time.Hour {
+		t.Fatalf("roster TTL with re-eval off = %s, want the 720h backstop like the outcomes", got)
+	}
+}
+
+// A head whose events keep being skipped (a green head frozen for weeks) must
+// keep its scope outcomes: each skip renews them, so a push and a force-push
+// back after labelStateTTL still find what to re-assert from.
+func TestProcess_SkippedHeadRenewsItsScopeOutcomes(t *testing.T) {
+	cache, mr := newRedisDedupe(t)
+	cache.WithMaxTTL(720 * time.Hour)
+	mcpMock := &fakeMCPClient{
+		data:      []byte(kustomizationOneInventoryEntry),
+		resources: map[string][]byte{"v1|ConfigMap|any|default": []byte(healthyConfigMapYAML)},
+	}
+	commenterMock := &fakeCommenter{prNumber: 42, prState: "open", prHeadSHA: "h1"}
+	cfg := &config.Config{
+		GitHubRepo: "owner/repo", LLMProvider: "none", PRLabelEnabled: true,
+		ReadinessPollInterval: time.Millisecond, ReadinessPollTimeout: 10 * time.Millisecond,
+		DedupePRReEvalTTL: 30 * 24 * time.Hour, // keeps the head on the "already analysed" skip
+	}
+	proc := New(cfg, mcpMock, readiness.NewChecker(mcpMock), nil, commenterMock, nil, cache, slog.Default())
+	event := eventv1.Event{InvolvedObject: corev1.ObjectReference{Kind: "Kustomization", Name: "apps", Namespace: "default"}}
+	if err := proc.Process(context.Background(), event, "srcrev"); err != nil {
+		t.Fatalf("Process: %v", err)
+	}
+	mr.FastForward(6 * 24 * time.Hour)
+	if err := proc.Process(context.Background(), event, "srcrev"); err != nil {
+		t.Fatalf("skipped Process: %v", err)
+	}
+	if got := labelStateKeyTTL(t, mr); got != proc.scopeOutcomeTTL() || got <= cfg.DedupePRReEvalTTL {
+		t.Fatalf("scope outcomes TTL after a skip = %s, want renewed to %s, past the admission mark's %s",
+			got, proc.scopeOutcomeTTL(), cfg.DedupePRReEvalTTL)
+	}
+	if got := mr.TTL("p:label:owner/repo:pr42:roster"); got != proc.scopeOutcomeTTL() {
+		t.Fatalf("roster TTL after a skip = %s, want renewed to %s with the outcomes", got, proc.scopeOutcomeTTL())
+	}
+	if success := proc.outcomeRecordTTL(string(bridgegithub.OutcomeSuccess)); proc.scopeOutcomeTTL() < success {
+		t.Fatalf("scope outcomes TTL %s, want at least the success outcome record's %s (frozen-healthy skip)", proc.scopeOutcomeTTL(), success)
+	}
+}
+
+// The roster decides whether a head's outcomes are complete, so skipped events
+// must keep it alive with them. The roster holds apps and web; on head h2 only
+// apps reports (success), so the label is held at flux-warning. apps' events
+// keep being skipped past labelStateTTL after the roster was last written: an
+// expired roster would read as empty and the re-assert would write
+// flux-success, although web never reported for h2.
+func TestProcess_SkippedHeadKeepsTheRosterAlive(t *testing.T) {
+	cache, mr := newRedisDedupe(t)
+	cache.WithMaxTTL(720 * time.Hour)
+	mcpMock := &fakeMCPClient{
+		data:      []byte(kustomizationOneInventoryEntry),
+		resources: map[string][]byte{"v1|ConfigMap|any|default": []byte(healthyConfigMapYAML)},
+	}
+	commenterMock := &fakeCommenter{prNumber: 42, prState: "open", prHeadSHA: "h1"}
+	cfg := &config.Config{
+		GitHubRepo: "owner/repo", LLMProvider: "none", PRLabelEnabled: true,
+		ReadinessPollInterval: time.Millisecond, ReadinessPollTimeout: 10 * time.Millisecond,
+		DedupePRReEvalTTL: 30 * 24 * time.Hour, // keeps the head on the "already analysed" skip
+	}
+	proc := New(cfg, mcpMock, readiness.NewChecker(mcpMock), nil, commenterMock, nil, cache, slog.Default())
+	ctx := context.Background()
+	event := eventv1.Event{InvolvedObject: corev1.ObjectReference{Kind: "Kustomization", Name: "apps", Namespace: "default"}}
+
+	// h1: apps and web report → roster {apps, web}.
+	if err := proc.Process(ctx, event, "srcrev"); err != nil {
+		t.Fatalf("Process apps@h1: %v", err)
+	}
+	if err := proc.reconcileLabels(ctx, "owner", "repo", "default/web", bridgegithub.PRInfo{Number: 42, HeadSHA: "h1"}, bridgegithub.OutcomeSuccess); err != nil {
+		t.Fatalf("reconcileLabels web@h1: %v", err)
+	}
+	// h2: only apps reports → success held, flux-warning.
+	commenterMock.prHeadSHA = "h2"
+	if err := proc.Process(ctx, event, "srcrev"); err != nil {
+		t.Fatalf("Process apps@h2: %v", err)
+	}
+	last := func() labelCall { return commenterMock.labelCalls[len(commenterMock.labelCalls)-1] }
+	if l := last(); l.HeadSHA != "h2" || l.Outcome != bridgegithub.OutcomeWarning {
+		t.Fatalf("setup: label = %+v, want flux-warning on h2 (web pending)", l)
+	}
+
+	// apps' events keep being skipped, past labelStateTTL since the roster write.
+	for range 2 {
+		mr.FastForward(5 * 24 * time.Hour)
+		if err := proc.Process(ctx, event, "srcrev"); err != nil {
+			t.Fatalf("skipped Process: %v", err)
+		}
+	}
+	if l := last(); l.HeadSHA != "h2" || l.Outcome != bridgegithub.OutcomeWarning {
+		t.Fatalf("label after the roster's original expiry = %+v, want flux-warning on h2: web never reported", l)
+	}
+}
+
+// On Redis, a PR's recorded visit outlives the records keyed by it, also
+// with a persistence backstop shorter than the success outcome record's 7
+// days, and every event for the head renews it. Lost, it would make a return
+// to the head look like its first visit, whose records are still held.
+func TestResolveHeadEpochs_VisitOutlivesItsRecords(t *testing.T) {
+	cache, mr := newRedisDedupe(t)
+	cache = cache.WithMaxTTL(time.Hour)
+	commenterMock := &fakeCommenter{prNumber: 42, prState: "open", prHeadSHA: "h1"}
+	cfg := &config.Config{GitHubRepo: "owner/repo", LLMProvider: "none", PRLabelEnabled: true, DedupePersistenceMaxTTL: time.Hour}
+	proc := New(cfg, &fakeMCPClient{}, nil, nil, commenterMock, nil, cache, slog.Default())
+	looked := []bridgegithub.PRInfo{{Number: 42, State: "open", HeadSHA: "h1"}}
+	const visitKey = "p:label:owner/repo:pr42:head"
+	successRecord := proc.outcomeRecordTTL(string(bridgegithub.OutcomeSuccess))
+
+	if _, err := proc.resolveHeadEpochs(context.Background(), "owner", "repo", looked); err != nil {
+		t.Fatalf("resolveHeadEpochs: %v", err)
+	}
+	if ttl := mr.TTL(visitKey); ttl <= successRecord {
+		t.Fatalf("visit TTL = %s, want longer than the success outcome record's %s", ttl, successRecord)
+	}
+
+	mr.FastForward(6 * 24 * time.Hour)
+	if _, err := proc.resolveHeadEpochs(context.Background(), "owner", "repo", looked); err != nil {
+		t.Fatalf("resolveHeadEpochs: %v", err)
+	}
+	if ttl := mr.TTL(visitKey); ttl <= successRecord {
+		t.Errorf("visit TTL after a later event = %s, want it renewed past %s", ttl, successRecord)
+	}
+}
+
+// A delivery that can't read the PR's visit can't tell whether its analysis
+// was superseded by a return to the head, so it changes nothing: no comment
+// post or removal, no label, and an error so the mark is released.
+func TestDeliver_UnreadableVisitChangesNothing(t *testing.T) {
+	for _, suppress := range []bool{false, true} {
+		t.Run(fmt.Sprintf("suppress=%v", suppress), func(t *testing.T) {
+			cache, mr := newRedisDedupe(t)
+			commenterMock := &fakeCommenter{prNumber: 42, prState: "open", prHeadSHA: "h1"}
+			cfg := &config.Config{GitHubRepo: "owner/repo", LLMProvider: "none", PRLabelEnabled: true}
+			proc := New(cfg, &fakeMCPClient{}, nil, nil, commenterMock, nil, cache, slog.Default())
+			mr.SetError("LOADING simulated outage")
+
+			d := prDelivery{owner: "owner", repo: "repo", ns: "default", name: "apps", body: "b", outcome: bridgegithub.OutcomeSuccess, suppress: suppress}
+			keep := map[int]bool{}
+			if _, err := proc.deliver(context.Background(), d, []bridgegithub.PRInfo{{Number: 42, State: "open", HeadSHA: "h1"}}, keep); err == nil {
+				t.Fatal("deliver with an unreadable visit: err = nil, want an error")
+			}
+			if len(commenterMock.posts) != 0 || len(commenterMock.removeCalls) != 0 || len(commenterMock.labelCalls) != 0 || keep[42] {
+				t.Errorf("deliver changed the PR: posts %d, removes %d, labels %d, mark kept %v",
+					len(commenterMock.posts), len(commenterMock.removeCalls), len(commenterMock.labelCalls), keep[42])
+			}
+			if err := proc.reconcileLabels(context.Background(), "owner", "repo", "default/apps", bridgegithub.PRInfo{Number: 42, State: "open", HeadSHA: "h1"}, bridgegithub.OutcomeSuccess); err == nil || len(commenterMock.labelCalls) != 0 {
+				t.Errorf("reconcileLabels with an unreadable visit = %v, %d label calls; want an error and no label", err, len(commenterMock.labelCalls))
+			}
+		})
+	}
+}
+
+// breakHeadScopes turns the head's Redis set into a plain string, so every
+// write of it fails (WRONGTYPE) while the rest of the backend works.
+func breakHeadScopes(t *testing.T, cache *dedupe.Cache, mr *miniredis.Miniredis, head string) {
+	t.Helper()
+	_ = cache.AddHeadScope("owner", "repo", 42, head, "probe", 0)
+	for _, k := range mr.Keys() {
+		if strings.HasSuffix(k, ":expect:"+head) {
+			mr.Del(k)
+			if err := mr.Set(k, "broken"); err != nil {
+				t.Fatalf("set %s: %v", k, err)
+			}
+			return
+		}
+	}
+	t.Fatalf("no head set key among %v", mr.Keys())
+}
+
+// A delivery whose Kustomization can't be recorded in its head's set is
+// retried (the mark is released): kept, skipped events would only backfill
+// it, and a return to the head before then would turn green without it. A
+// retirement whose record fails is retried the same way, and leaves the
+// Kustomization on the roster until it lands.
+func TestDeliver_UnsavedHeadScopeIsRetried(t *testing.T) {
+	for _, retire := range []bool{false, true} {
+		t.Run(fmt.Sprintf("retire=%v", retire), func(t *testing.T) {
+			cache, mr := newRedisDedupe(t)
+			commenterMock := &fakeCommenter{prNumber: 42, prState: "open", prHeadSHA: "h1"}
+			cfg := &config.Config{GitHubRepo: "owner/repo", LLMProvider: "none", PRLabelEnabled: true, CommentOnSuccess: true}
+			proc := New(cfg, &fakeMCPClient{}, nil, nil, commenterMock, nil, cache, slog.Default())
+			_ = cache.SetPRHeadEpoch("owner", "repo", 42, "h1", "", 0)
+			cache.AddPRScope("owner", "repo", 42, "default/web", 0)
+			breakHeadScopes(t, cache, mr, "h1")
+
+			d := prDelivery{owner: "owner", repo: "repo", ns: "default", name: "web", body: "report", outcome: bridgegithub.OutcomeSuccess}
+			if retire {
+				d.record, d.retireScope = outcomeRecordSelfRemoval, true
+			}
+			keepMark := map[int]bool{}
+			if _, err := proc.deliver(context.Background(), d, []bridgegithub.PRInfo{{Number: 42, State: "open", HeadSHA: "h1"}}, keepMark); err != nil {
+				t.Fatalf("deliver: %v", err)
+			}
+			if keepMark[42] {
+				t.Error("the mark was kept although the head's set wasn't written; nothing would retry it")
+			}
+			if !slices.Contains(cache.PRScopes("owner", "repo", 42), "default/web") {
+				t.Errorf("web left the roster before its head's set was written: %v", cache.PRScopes("owner", "repo", 42))
+			}
+		})
+	}
+}
+
+// Heads analysed before the per-head set existed have none. A skipped event
+// for such a head fills it from the visit's outcomes, and a return to one
+// still without a set fills it from its outcomes under the plain head key,
+// before relying on it. Either way a Kustomization that reported its own
+// removal there goes in as retired (no entry for it is needed beforehand),
+// and the fill is saved, so a later return after an incomplete visit still
+// waits for every Kustomization.
+func TestHeadScopes_LegacyHeadsAreBackfilled(t *testing.T) {
+	setup := func(t *testing.T) (*dedupe.Cache, *fakeCommenter, *Processor) {
+		cache, _ := newRedisDedupe(t)
+		commenterMock := &fakeCommenter{prNumber: 42, prState: "open", prHeadSHA: "h1"}
+		cfg := &config.Config{GitHubRepo: "owner/repo", LLMProvider: "none", PRLabelEnabled: true}
+		proc := New(cfg, &fakeMCPClient{}, nil, nil, commenterMock, nil, cache, slog.Default())
+		for _, scope := range []string{"default/api", "default/web", "default/old"} {
+			cache.PutScopeOutcome("owner", "repo", 42, "h1", scope, "success", 0) // before the upgrade
+		}
+		cache.RecordPROutcome("default", "old", 42, "h1", outcomeRecordSelfRemoval, 0)
+		return cache, commenterMock, proc
+	}
+	want := map[string]bool{"default/api": false, "default/web": false, "default/old": true}
+	sorted := func(s []string) []string { slices.Sort(s); return s }
+
+	t.Run("skipped event", func(t *testing.T) {
+		cache, _, proc := setup(t)
+		proc.reassertPRLabel(context.Background(), "owner", "repo", bridgegithub.PRInfo{Number: 42, State: "open", HeadSHA: "h1"})
+		if got, err := cache.ReadHeadScopes("owner", "repo", 42, "h1"); err != nil || !maps.Equal(got, want) {
+			t.Errorf("head set after a skipped event = %v, %v; want %v", got, err, want)
+		}
+	})
+	t.Run("return without a set", func(t *testing.T) {
+		cache, commenterMock, proc := setup(t)
+		ctx := context.Background()
+		visit := func(head string) bridgegithub.PRInfo {
+			t.Helper()
+			commenterMock.prHeadSHA = head
+			got, err := proc.resolveHeadEpochs(ctx, "owner", "repo", []bridgegithub.PRInfo{{Number: 42, State: "open", HeadSHA: head}})
+			if err != nil || len(got) != 1 {
+				t.Fatalf("resolveHeadEpochs %s = %+v, %v", head, got, err)
+			}
+			return got[0]
+		}
+		_ = cache.SetPRHeadEpoch("owner", "repo", 42, "h2", "e2", 0)
+		back := visit("h1")
+		if got := sorted(cache.PRScopes("owner", "repo", 42)); !slices.Equal(got, []string{"default/api", "default/web"}) {
+			t.Errorf("roster after the return = %v, want api and web", got)
+		}
+		if got, err := cache.ReadHeadScopes("owner", "repo", 42, "h1"); err != nil || !maps.Equal(got, want) {
+			t.Errorf("head set after the return = %v, %v; want %v saved", got, err, want)
+		}
+
+		// Only api reports before the PR leaves again; h2 de-scopes web.
+		if err := proc.reconcileLabels(ctx, "owner", "repo", "default/api", back, bridgegithub.OutcomeSuccess); err != nil {
+			t.Fatalf("reconcileLabels: %v", err)
+		}
+		h2 := visit("h2")
+		proc.descopeLabel(ctx, "owner", "repo", h2, "default/web")
+		visit("h1")
+		if !slices.Contains(cache.PRScopes("owner", "repo", 42), "default/web") {
+			t.Errorf("second return dropped web: roster %v", cache.PRScopes("owner", "repo", 42))
+		}
+	})
+}
+
+// The fill of a head's set fails on an unreadable outcomes map like on an
+// unreadable set: a return to a head without a set then records no visit
+// and lists nothing, and the next event retries, instead of recording a
+// visit whose roster misses the head's Kustomizations.
+func TestResolveHeadEpochs_UnreadableLegacyOutcomesKeepTheVisitUnrecorded(t *testing.T) {
+	cache, mr := newRedisDedupe(t)
+	commenterMock := &fakeCommenter{prNumber: 42, prState: "open", prHeadSHA: "h1"}
+	cfg := &config.Config{GitHubRepo: "owner/repo", LLMProvider: "none", PRLabelEnabled: true}
+	proc := New(cfg, &fakeMCPClient{}, nil, nil, commenterMock, nil, cache, slog.Default())
+	_ = cache.SetPRHeadEpoch("owner", "repo", 42, "h2", "e2", 0)
+	k := "p:label:owner/repo:pr42:h1"
+	if err := mr.Set(k, "broken"); err != nil {
+		t.Fatalf("set %s: %v", k, err)
+	}
+	_, err := proc.resolveHeadEpochs(context.Background(), "owner", "repo", []bridgegithub.PRInfo{{Number: 42, State: "open", HeadSHA: "h1"}})
+	if !errors.Is(err, errHeadScopesUnreadable) {
+		t.Errorf("resolveHeadEpochs = %v, want errHeadScopesUnreadable", err)
+	}
+	if head, _, _, _ := cache.PRHeadEpoch("owner", "repo", 42); head != "h2" {
+		t.Errorf("visit = %s, want h2 still recorded", head)
+	}
+}
+
+// Skipped events renew a head's set along with its outcomes and the roster,
+// also when nothing is missing from it, so a long incomplete visit doesn't
+// let the set expire and be rebuilt from the outcomes of that visit alone.
+func TestReassertPRLabel_RenewsTheHeadSet(t *testing.T) {
+	cache, mr := newRedisDedupe(t)
+	commenterMock := &fakeCommenter{prNumber: 42, prState: "open", prHeadSHA: "h1"}
+	cfg := &config.Config{GitHubRepo: "owner/repo", LLMProvider: "none", PRLabelEnabled: true, DedupePRReEvalTTL: time.Hour}
+	proc := New(cfg, &fakeMCPClient{}, nil, nil, commenterMock, nil, cache, slog.Default())
+	cache.PutScopeOutcome("owner", "repo", 42, "h1", "default/api", "success", time.Minute)
+	_ = cache.AddHeadScope("owner", "repo", 42, "h1", "default/api", time.Minute)
+	_ = cache.AddHeadScope("owner", "repo", 42, "h1", "default/web", time.Minute)
+	proc.reassertPRLabel(context.Background(), "owner", "repo", bridgegithub.PRInfo{Number: 42, State: "open", HeadSHA: "h1"})
+	if got, want := mr.TTL("p:label:owner/repo:pr42:expect:h1"), proc.scopeOutcomeTTL(); got != want {
+		t.Errorf("head set TTL after a skipped event = %v, want %v", got, want)
+	}
+}
+
+// A delayed skipped event of a visit the PR left doesn't backfill the head's
+// set: the PR returned to the head since, and the current visit de-scoped a
+// Kustomization from it, which the old visit's outcomes would add back.
+func TestReassertPRLabel_ObsoleteVisitDoesNotBackfill(t *testing.T) {
+	cache, _ := newRedisDedupe(t)
+	commenterMock := &fakeCommenter{prNumber: 42, prState: "open", prHeadSHA: "h1"}
+	cfg := &config.Config{GitHubRepo: "owner/repo", LLMProvider: "none", PRLabelEnabled: true}
+	proc := New(cfg, &fakeMCPClient{}, nil, nil, commenterMock, nil, cache, slog.Default())
+	for _, scope := range []string{"default/api", "default/web"} {
+		cache.PutScopeOutcome("owner", "repo", 42, "h1", scope, "success", 0) // the first visit
+	}
+	_ = cache.AddHeadScope("owner", "repo", 42, "h1", "default/api", 0) // web was de-scoped since
+	_ = cache.SetPRHeadEpoch("owner", "repo", 42, "h1", "e2", 0)        // the return
+	proc.reassertPRLabel(context.Background(), "owner", "repo", bridgegithub.PRInfo{Number: 42, State: "open", HeadSHA: "h1"})
+	got, err := cache.ReadHeadScopes("owner", "repo", 42, "h1")
+	if err != nil || !maps.Equal(got, map[string]bool{"default/api": false}) {
+		t.Errorf("head set after an obsolete skipped event = %v, %v; want only api", got, err)
 	}
 }

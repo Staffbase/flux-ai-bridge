@@ -15,6 +15,7 @@
 package dedupe_test
 
 import (
+	"maps"
 	"strconv"
 	"testing"
 	"time"
@@ -614,5 +615,229 @@ func TestRedis_ReadPRScopesSurfacesReadError(t *testing.T) {
 	}
 	if got := c.PRScopes("o", "r", 1); len(got) != 0 {
 		t.Fatalf("PRScopes during an outage = %v, want empty (best-effort)", got)
+	}
+}
+
+// A PR's head visit (head + epoch) behaves the same on both backends: nothing
+// recorded at first, and the latest visit wins.
+func TestPRHeadEpoch_RoundTrip(t *testing.T) {
+	redisCache, _ := newRedis(t)
+	for name, c := range map[string]*dedupe.Cache{"memory": dedupe.NewNoExpiry(16), "redis": redisCache} {
+		t.Run(name, func(t *testing.T) {
+			if _, _, ok, err := c.PRHeadEpoch("o", "r", 42); ok || err != nil {
+				t.Fatalf("PRHeadEpoch before any visit = (ok %v, err %v), want nothing recorded", ok, err)
+			}
+			_ = c.SetPRHeadEpoch("o", "r", 42, "h1", "", 0)
+			_ = c.SetPRHeadEpoch("o", "r", 42, "h2", "e1", 0)
+			if head, epoch, ok, err := c.PRHeadEpoch("o", "r", 42); !ok || err != nil || head != "h2" || epoch != "e1" {
+				t.Fatalf("PRHeadEpoch = (%q, %q, %v, %v), want the latest visit (h2, e1)", head, epoch, ok, err)
+			}
+
+		})
+	}
+}
+
+// In memory, a PR's recorded visit has its own LRU: per-head label state for
+// other PRs can't evict it while its admission marks are still held.
+func TestPRHeadEpoch_SurvivesLabelStateChurn(t *testing.T) {
+	c := dedupe.NewNoExpiry(4)
+	_ = c.SetPRHeadEpoch("o", "r", 42, "h2", "e1", 0)
+	for pr := 1; pr <= 10; pr++ {
+		c.PutScopeOutcome("o", "r", pr, "h", "ns/k", "success", 0)
+		c.AddPRScope("o", "r", pr, "ns/k", 0)
+	}
+	if head, epoch, ok, err := c.PRHeadEpoch("o", "r", 42); !ok || err != nil || head != "h2" || epoch != "e1" {
+		t.Fatalf("PRHeadEpoch after label-state churn = (%q, %q, %v, %v), want the visit kept", head, epoch, ok, err)
+	}
+}
+
+// A visit's expiry is only ever extended: records written under longer
+// settings (a lowered DEDUPE_PR_REEVAL_TTL) are still keyed by the visits it
+// holds, so neither a new visit nor a renewal under shorter settings may let
+// it lapse before them. A longer renewal extends it as usual.
+func TestPRHeadEpoch_ExpiryIsNeverShortened(t *testing.T) {
+	c, mr := newRedis(t)
+	key := "flux-ai-bridge:dedupe:label:o/r:pr42:head"
+	_ = c.SetPRHeadEpoch("o", "r", 42, "h1", "", 30*24*time.Hour)
+	if got := mr.TTL(key); got != 30*24*time.Hour {
+		t.Fatalf("new visit TTL = %v, want 30 days", got)
+	}
+	_ = c.SetPRHeadEpoch("o", "r", 42, "h2", "e2", 7*24*time.Hour)
+	c.TouchPRHeadEpoch("o", "r", 42, 7*24*time.Hour)
+	if got := mr.TTL(key); got != 30*24*time.Hour {
+		t.Errorf("visit TTL after shorter settings = %v, want the 30 days kept", got)
+	}
+	c.TouchPRHeadEpoch("o", "r", 42, 40*24*time.Hour)
+	if got := mr.TTL(key); got != 40*24*time.Hour {
+		t.Errorf("visit TTL after a longer renewal = %v, want 40 days", got)
+	}
+	c.TouchPRHeadEpoch("o", "r", 7, time.Hour) // no visit: nothing to renew
+	if mr.Exists("flux-ai-bridge:dedupe:label:o/r:pr7:head") {
+		t.Error("renewing a missing visit created it")
+	}
+}
+
+// A head's set is kept per head, across visits, until the head de-scopes or
+// retires a Kustomization. Filling it only where entries are absent can't
+// bring back a retired one, while a report can. An unreadable set reports the
+// backend error.
+func TestHeadScopes_KeptPerHeadUntilDropped(t *testing.T) {
+	r, mr := newRedis(t)
+	for name, c := range map[string]*dedupe.Cache{"memory": dedupe.NewNoExpiry(16), "redis": r} {
+		t.Run(name, func(t *testing.T) {
+			read := func(head string) map[string]bool {
+				t.Helper()
+				got, err := c.ReadHeadScopes("o", "r", 42, head)
+				if err != nil {
+					t.Fatalf("ReadHeadScopes(%s): %v", head, err)
+				}
+				return got
+			}
+			if got := read("h1"); len(got) != 0 {
+				t.Fatalf("a head never seen has a set: %v", got)
+			}
+			_ = c.AddHeadScope("o", "r", 42, "H1", "ns/api", 0)
+			_ = c.AddHeadScope("o", "r", 42, "h1", "ns/web", 0)
+			_ = c.AddHeadScope("o", "r", 42, "h1", "ns/old", 0)
+			_ = c.AddHeadScope("o", "r", 42, "h2", "ns/api", 0)
+			c.PutScopeOutcome("o", "r", 42, "h1", "ns/other", "success", 0) // a visit's outcomes
+			if err := c.RemoveHeadScope("o", "r", 42, "h2", "ns/api"); err != nil {
+				t.Fatalf("RemoveHeadScope: %v", err)
+			}
+			if err := c.RetireHeadScope("o", "r", 42, "h1", "ns/old", 0); err != nil {
+				t.Fatalf("RetireHeadScope: %v", err)
+			}
+			if err := c.WriteHeadScopes("o", "r", 42, "h1", map[string]bool{"ns/old": false, "ns/db": true}, true, 0); err != nil {
+				t.Fatalf("WriteHeadScopes: %v", err)
+			}
+			want := map[string]bool{"ns/api": false, "ns/web": false, "ns/old": true, "ns/db": true}
+			if got := read("h1"); !maps.Equal(got, want) {
+				t.Errorf("ReadHeadScopes(h1) = %v, want %v", got, want)
+			}
+			if got := read("h2"); len(got) != 0 {
+				t.Errorf("ReadHeadScopes(h2) = %v, want none", got)
+			}
+			_ = c.AddHeadScope("o", "r", 42, "h1", "ns/old", 0) // it reported after all
+			if got := read("h1"); got["ns/old"] {
+				t.Errorf("a report didn't replace the retirement: %v", got)
+			}
+		})
+	}
+	mr.SetError("LOADING")
+	if _, err := r.ReadHeadScopes("o", "r", 42, "h1"); err == nil {
+		t.Error("ReadHeadScopes on an outage returned no error")
+	}
+}
+
+// Label state (a head's outcomes, the PR roster, a head's set) is only ever
+// given a longer expiry: after DEDUPE_PR_REEVAL_TTL is lowered, writes and
+// renewals under the shorter setting must not let it lapse before the
+// admission marks written under the longer one, which keep heads skipped and
+// rely on it.
+func TestLabelState_ExpiryIsNeverShortened(t *testing.T) {
+	c, mr := newRedis(t)
+	long, short := 30*24*time.Hour, 7*24*time.Hour
+	c.PutScopeOutcome("o", "r", 42, "h1", "ns/api", "success", long)
+	c.AddPRScope("o", "r", 42, "ns/api", long)
+	_ = c.AddHeadScope("o", "r", 42, "h1", "ns/api", long)
+
+	c.PutScopeOutcome("o", "r", 42, "h1", "ns/web", "success", short)
+	c.TouchScopeOutcomes("o", "r", 42, "h1", short)
+	c.AddPRScope("o", "r", 42, "ns/web", short)
+	c.TouchPRScopes("o", "r", 42, short)
+	_ = c.AddHeadScope("o", "r", 42, "h1", "ns/web", short)
+	for _, k := range mr.Keys() {
+		if got := mr.TTL(k); got != long {
+			t.Errorf("%s TTL = %v after shorter settings, want %v kept", k, got, long)
+		}
+	}
+}
+
+// Replicas renewing label state with different settings at once (a rolling
+// change of DEDUPE_PR_REEVAL_TTL) can't shorten its expiry from a stale PTTL
+// read: the server compares against the current expiry. A new map gets the
+// expiry, and so does one on a server without EXPIRE NX/GT, where a plain
+// EXPIRE decided from the read is all there is.
+func TestLabelState_StaleReadDoesNotShortenTheExpiry(t *testing.T) {
+	long, short := 30*24*time.Hour, 7*24*time.Hour
+	c, mr := newRedis(t)
+	key := "flux-ai-bridge:dedupe:label:o/r:pr42:h1"
+	c.PutScopeOutcome("o", "r", 42, "h1", "ns/api", "success", long)
+	// This replica read one hour left before another renewed it to 30 days.
+	if err := c.WriteLabelStateAfterRead("o/r:pr42:h1", "ns/web", "success", time.Hour, short); err != nil {
+		t.Fatalf("write: %v", err)
+	}
+	if got := mr.TTL(key); got != long {
+		t.Errorf("TTL after a write from a stale read = %v, want %v kept", got, long)
+	}
+	if err := c.WriteLabelStateAfterRead("o/r:pr42:h2", "ns/web", "success", -2, short); err != nil {
+		t.Fatalf("write: %v", err)
+	}
+	if got := mr.TTL("flux-ai-bridge:dedupe:label:o/r:pr42:h2"); got != short {
+		t.Errorf("TTL of a new map = %v, want %v", got, short)
+	}
+
+	c.DisableExpireGT()
+	c.PutScopeOutcome("o", "r", 42, "h1", "ns/db", "success", short)
+	if got := mr.TTL(key); got != long {
+		t.Errorf("TTL after a shorter write without EXPIRE GT = %v, want %v kept", got, long)
+	}
+	c.PutScopeOutcome("o", "r", 42, "h3", "ns/db", "success", short)
+	if got := mr.TTL("flux-ai-bridge:dedupe:label:o/r:pr42:h3"); got != short {
+		t.Errorf("TTL of a new map without EXPIRE GT = %v, want %v", got, short)
+	}
+}
+
+// A PR without a recorded visit may be one whose visit was lost. In memory,
+// once the visits LRU evicted a visit, a first visit gets an epoch naming the
+// eviction count, so it can't reuse the records of a visit recorded before.
+// Redis keeps the plain head key (its visits outlive their records), so the
+// records written before an upgrade stay valid.
+func TestFirstVisitEpoch_NamesVisitEvictions(t *testing.T) {
+	c := dedupe.NewNoExpiry(2)
+	for pr := 1; pr <= 2; pr++ {
+		_ = c.SetPRHeadEpoch("o", "r", pr, "h", "", 0)
+	}
+	if got := c.FirstVisitEpoch(); got != "" {
+		t.Fatalf("FirstVisitEpoch before any eviction = %q, want \"\"", got)
+	}
+	_ = c.SetPRHeadEpoch("o", "r", 3, "h", "", 0) // evicts PR 1's visit
+	first := c.FirstVisitEpoch()
+	if first == "" {
+		t.Fatal("FirstVisitEpoch after an eviction = \"\", want an epoch of its own")
+	}
+	_ = c.SetPRHeadEpoch("o", "r", 4, "h", "", 0) // evicts PR 2's visit
+	if got := c.FirstVisitEpoch(); got == first || got == "" {
+		t.Errorf("FirstVisitEpoch after a second eviction = %q, want one differing from %q", got, first)
+	}
+
+	r, _ := newRedis(t)
+	for pr := 1; pr <= 10; pr++ {
+		_ = r.SetPRHeadEpoch("o", "r", pr, "h", "", 0)
+	}
+	if got := r.FirstVisitEpoch(); got != "" {
+		t.Errorf("Redis FirstVisitEpoch = %q, want \"\" (the plain head key)", got)
+	}
+}
+
+// In memory, the roster and a head's outcomes share the label-state LRU with
+// every other PR's. A skipped head touches them, so the LRU keeps them while
+// other PRs' label state comes and goes; evicted, the roster would read as
+// empty and let a partial head look complete.
+func TestTouchLabelState_KeepsInMemoryEntries(t *testing.T) {
+	c := dedupe.NewNoExpiry(4)
+	c.AddPRScope("o", "r", 42, "ns/a", 0)
+	c.AddPRScope("o", "r", 42, "ns/b", 0)
+	c.PutScopeOutcome("o", "r", 42, "h1", "ns/a", "failure", 0)
+	for pr := 1; pr <= 10; pr++ {
+		c.PutScopeOutcome("o", "r", pr, "h", "ns/k", "success", 0)
+		c.TouchPRScopes("o", "r", 42, 0)
+		c.TouchScopeOutcomes("o", "r", 42, "h1", 0)
+	}
+	if got := c.PRScopes("o", "r", 42); len(got) != 2 {
+		t.Errorf("roster after churn = %v, want both scopes kept", got)
+	}
+	if got := c.ScopeOutcomes("o", "r", 42, "h1"); got["ns/a"] != "failure" {
+		t.Errorf("outcomes after churn = %v, want them kept", got)
 	}
 }

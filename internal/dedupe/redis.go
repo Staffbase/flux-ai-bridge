@@ -68,6 +68,9 @@ type redisStore struct {
 	// lastFailure is the UnixNano time of the last failed admission write,
 	// 0 once one succeeds again. Backs Cache.Available.
 	lastFailure atomic.Int64
+	// noExpireGT is set once the server rejected EXPIRE NX/GT (Redis before
+	// 7.0): label-state expiries are then extended by a plain EXPIRE.
+	noExpireGT atomic.Bool
 }
 
 // bound applies the maxTTL backstop to a "never expire" ttl. A positive ttl
@@ -259,16 +262,106 @@ func (r *redisStore) hsetScopeOutcome(key, field, outcome string, ttl time.Durat
 // hset is hsetScopeOutcome with the backend error, for callers that must
 // not carry on when the write didn't land.
 func (r *redisStore) hset(key, field, value string, ttl time.Duration) error {
+	return r.hsetFields(key, map[string]string{field: value}, false, ttl)
+}
+
+// hsetFields writes fields to a label-state map, all in one HSET (atomic:
+// none or all land), or field by field with HSETNX when onlyIfAbsent. The
+// expiry is extended to ttl, never shortened (see execExtending). Costs a
+// PTTL read before the write.
+func (r *redisStore) hsetFields(key string, fields map[string]string, onlyIfAbsent bool, ttl time.Duration) error {
 	ctx, cancel := r.ctx()
 	defer cancel()
 	rk := r.labelKeyOf(key)
+	left, err := r.client.PTTL(ctx, rk).Result()
+	if err != nil {
+		return err
+	}
 	pipe := r.client.Pipeline()
-	pipe.HSet(ctx, rk, field, value)
-	if ttl = r.bound(ttl); ttl > 0 {
+	if onlyIfAbsent {
+		for f, v := range fields {
+			pipe.HSetNX(ctx, rk, f, v)
+		}
+	} else {
+		pipe.HSet(ctx, rk, fields)
+	}
+	return r.execExtending(ctx, pipe, rk, left, ttl)
+}
+
+// expireLabelState renews a label-state map's expiry without changing the
+// map, never shortening it (see execExtending); a missing key stays missing.
+// Best-effort.
+func (r *redisStore) expireLabelState(key string, ttl time.Duration) {
+	ctx, cancel := r.ctx()
+	defer cancel()
+	rk := r.labelKeyOf(key)
+	left, err := r.client.PTTL(ctx, rk).Result()
+	if err == nil && left != pttlMissing {
+		err = r.execExtending(ctx, r.client.Pipeline(), rk, left, ttl)
+	}
+	if err != nil {
+		slog.Default().Warn("dedupe: redis EXPIRE label-state failed (best-effort)",
+			"key", key, "error", err.Error())
+	}
+}
+
+// PTTL's answers for a key without an expiry and a missing key, as go-redis
+// returns them (unscaled).
+const (
+	pttlNoExpiry = time.Duration(-1)
+	pttlMissing  = time.Duration(-2)
+)
+
+// execExtending runs pipe, whose commands write rk, together with the change
+// that extends rk's expiry to ttl. left is rk's remaining lifetime (PTTL)
+// read before. Label state written under longer settings (a lowered
+// DEDUPE_PR_REEVAL_TTL) keeps its expiry, as do the admission marks and other
+// records that rely on it; a map without an expiry stays without, and a new
+// map gets ttl (none when the backstop turns ttl into "never expire").
+//
+// The extension is EXPIRE NX (a map just created) plus EXPIRE GT (a shorter
+// expiry), so the server compares against the current expiry: replicas
+// renewing with different settings at once can't shorten it from a stale
+// PTTL read. A server without those options (Redis before 7.0) gets a plain
+// EXPIRE decided from left, which such a race can still shorten.
+func (r *redisStore) execExtending(ctx context.Context, pipe redis.Pipeliner, rk string, left, ttl time.Duration) error {
+	ttl = r.bound(ttl)
+	var nx, gt *redis.BoolCmd
+	switch {
+	case left == pttlNoExpiry:
+		// No expiry outlasts any.
+	case ttl <= 0:
+		pipe.Persist(ctx, rk) // "never expire" outlasts any expiry
+	case !r.noExpireGT.Load():
+		nx = pipe.ExpireNX(ctx, rk, ttl)
+		gt = pipe.ExpireGT(ctx, rk, ttl)
+	case left == pttlMissing || left < ttl:
 		pipe.Expire(ctx, rk, ttl)
 	}
-	_, err := pipe.Exec(ctx)
-	return err
+	cmds, err := pipe.Exec(ctx)
+	if err == nil || nx == nil || !isServerError(nx.Err()) || !isServerError(gt.Err()) {
+		return err
+	}
+	for _, c := range cmds {
+		if c != redis.Cmder(nx) && c != redis.Cmder(gt) && c.Err() != nil {
+			return err
+		}
+	}
+	// The write landed; only the options were refused.
+	r.noExpireGT.Store(true)
+	slog.Default().Warn("dedupe: redis rejected EXPIRE NX/GT, extending label-state expiries with a plain EXPIRE (requires Redis 7+/Valkey for replicas with different settings)",
+		"error", nx.Err().Error())
+	if left == pttlMissing || left < ttl {
+		return r.client.Expire(ctx, rk, ttl).Err()
+	}
+	return nil
+}
+
+// isServerError reports whether err is an error reply from the server (as
+// opposed to a network or timeout failure).
+func isServerError(err error) bool {
+	var rerr redis.Error
+	return errors.As(err, &rerr)
 }
 
 func (r *redisStore) hdelScopeOutcome(key, field string) (bool, error) {
