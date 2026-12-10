@@ -66,9 +66,12 @@ type Driver interface {
 	// RemoveLabel removes a label from the PR; ErrNotFound when the PR
 	// doesn't carry it.
 	RemoveLabel(ctx context.Context, owner, repo string, prNumber int, name string) error
-	// ListPRFiles returns the files the PR changes. Status is one of "added",
-	// "modified", "removed" or "renamed"; ContentRef names the file's content
-	// for FileContent (for a removed file, its content before the PR).
+	// ListPRFiles returns the files the PR changes. The processor acts on the
+	// statuses "added", "modified", "removed" and "renamed", so a driver maps
+	// its forge's names for these onto them (GitHub's are these already; it
+	// also reports "copied", "changed" and "unchanged", which pass through).
+	// ContentRef names the file's content for FileContent (for a removed
+	// file, its content before the PR).
 	ListPRFiles(ctx context.Context, owner, repo string, pr PRInfo) ([]PRFile, error)
 	// FileContent returns the content a PRFile.ContentRef names.
 	FileContent(ctx context.Context, owner, repo, ref string) ([]byte, error)

@@ -233,6 +233,11 @@ func RunDriverContract(t *testing.T, setup func(t *testing.T, seed Seed) forge.D
 		if got, err := d.MergeBase(ctx, Owner, Repo, "main", "f1"); err != nil || got != "f1" {
 			t.Errorf("MergeBase(main, f1) = %q, %v; want f1", got, err)
 		}
+		// Walking back from merge reaches m1 before f1, but f1 is the merge
+		// base: m1 is an ancestor of it.
+		if got, err := d.MergeBase(ctx, Owner, Repo, "f1", "main"); err != nil || got != "f1" {
+			t.Errorf("MergeBase(f1, main) = %q, %v; want f1", got, err)
+		}
 		for _, tc := range []struct {
 			ancestor, descendant string
 			want                 bool

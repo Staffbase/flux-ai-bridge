@@ -43,7 +43,7 @@ func mergedPR(number int, commits ...string) forgetest.SeedPR {
 func shaCalls(fake *forgetest.FakeDriver, method, sha string) int {
 	n := 0
 	for _, c := range fake.Log() {
-		if c.Method == method && c.SHA == sha {
+		if c.Method == method && c.Ref == sha {
 			n++
 		}
 	}
@@ -55,7 +55,7 @@ func probedSHAs(fake *forgetest.FakeDriver) map[string]bool {
 	probed := map[string]bool{}
 	for _, c := range fake.Log() {
 		if c.Method == "ListPRsForCommit" {
-			probed[c.SHA] = true
+			probed[c.Ref] = true
 		}
 	}
 	return probed
@@ -125,7 +125,7 @@ func TestFindPRsForCommit_WalkFailureKeepsDirectMatches(t *testing.T) {
 		PRs:     []forgetest.SeedPR{openPR(1, mergeSHA), openPR(7, featureHead)},
 	})
 	fake.SetHook(func(_ context.Context, call forgetest.Call) error {
-		if call.Method == "CommitParents" && call.SHA == mergeSHA && walkBroken.Load() {
+		if call.Method == "CommitParents" && call.Ref == mergeSHA && walkBroken.Load() {
 			return errors.New("502 Bad Gateway")
 		}
 		return nil
@@ -225,7 +225,7 @@ func TestFindPRsForCommit_CoalescesConcurrent(t *testing.T) {
 	fake.SetHook(func(_ context.Context, call forgetest.Call) error {
 		// The merge commit's direct lookup is the first call of the walk:
 		// park the leader here so waiters queue behind it.
-		if call.Method == "ListPRsForCommit" && call.SHA == mergeSHA {
+		if call.Method == "ListPRsForCommit" && call.Ref == mergeSHA {
 			directMergeCalls.Add(1)
 			once.Do(func() { close(leaderEntered) })
 			<-release
@@ -312,7 +312,7 @@ func parkedWalkFake(entered chan<- struct{}, park func(ctx context.Context)) *fo
 		PRs:     []forgetest.SeedPR{openPR(7, prHead)},
 	})
 	fake.SetHook(func(ctx context.Context, call forgetest.Call) error {
-		if call.Method != "ListPRsForCommit" || call.SHA == prHead {
+		if call.Method != "ListPRsForCommit" || call.Ref == prHead {
 			return nil
 		}
 		first := false

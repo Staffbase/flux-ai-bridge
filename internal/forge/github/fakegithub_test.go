@@ -171,7 +171,9 @@ func (g *fakeGitHub) mux() *http.ServeMux {
 }
 
 // compare answers base...head with the status and merge base GitHub
-// reports.
+// reports. GitHub answers both in one request; the fake needs three calls
+// (MergeBase and IsAncestor both ways), so a hook on any of them fails the
+// whole compare.
 func (g *fakeGitHub) compare(w http.ResponseWriter, r *http.Request, base, head string) {
 	ctx, o, rp := r.Context(), owner(r), repoName(r)
 	mergeBase, err := g.fake.MergeBase(ctx, o, rp, base, head)
@@ -221,8 +223,15 @@ func (g *fakeGitHub) issue(w http.ResponseWriter, r *http.Request, n int, rest s
 		if writeErr(w, err) {
 			return
 		}
-		login, _ := g.fake.Identity(ctx)
-		writeJSON(w, http.StatusCreated, commentJSON(forge.Comment{ID: id, Body: in.Body, Author: login}))
+		// Answer with the stored comment, not another Identity call, so the
+		// fake's call log has one entry per driver call.
+		created := forge.Comment{ID: id, Body: in.Body}
+		for _, c := range g.fake.Comments(n) {
+			if c.ID == id {
+				created = c
+			}
+		}
+		writeJSON(w, http.StatusCreated, commentJSON(created))
 	case rest == "labels" && r.Method == http.MethodPost:
 		var names []string
 		_ = json.NewDecoder(r.Body).Decode(&names)

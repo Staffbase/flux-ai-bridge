@@ -35,9 +35,9 @@ type Call struct {
 	Method string
 	PR     int
 	ID     int64
-	// SHA is the commit, ref or base the call names; Head the head or
-	// descendant.
-	SHA    string
+	// Ref is the commit, branch, content ref or merge-base side the call
+	// names; Head the head or descendant.
+	Ref    string
 	Head   string
 	Path   string
 	Body   string
@@ -313,7 +313,7 @@ func (f *FakeDriver) Identity(ctx context.Context) (string, error) {
 }
 
 func (f *FakeDriver) ListPRsForCommit(ctx context.Context, _, _, sha string) ([]forge.PRInfo, error) {
-	if err := f.enter(ctx, Call{Method: "ListPRsForCommit", SHA: sha}); err != nil {
+	if err := f.enter(ctx, Call{Method: "ListPRsForCommit", Ref: sha}); err != nil {
 		return nil, err
 	}
 	defer f.mu.Unlock()
@@ -329,7 +329,7 @@ func (f *FakeDriver) ListPRsForCommit(ctx context.Context, _, _, sha string) ([]
 }
 
 func (f *FakeDriver) CommitParents(ctx context.Context, _, _, sha string) ([]string, error) {
-	if err := f.enter(ctx, Call{Method: "CommitParents", SHA: sha}); err != nil {
+	if err := f.enter(ctx, Call{Method: "CommitParents", Ref: sha}); err != nil {
 		return nil, err
 	}
 	defer f.mu.Unlock()
@@ -345,7 +345,7 @@ func (f *FakeDriver) DefaultBranch(ctx context.Context, _, _ string) (string, er
 }
 
 func (f *FakeDriver) MergeBase(ctx context.Context, _, _, base, head string) (string, error) {
-	if err := f.enter(ctx, Call{Method: "MergeBase", SHA: base, Head: head}); err != nil {
+	if err := f.enter(ctx, Call{Method: "MergeBase", Ref: base, Head: head}); err != nil {
 		return "", err
 	}
 	defer f.mu.Unlock()
@@ -353,16 +353,32 @@ func (f *FakeDriver) MergeBase(ctx context.Context, _, _, base, head string) (st
 	for _, sha := range f.history(f.resolve(base)) {
 		inBase[sha] = true
 	}
+	var common []string
 	for _, sha := range f.history(f.resolve(head)) {
 		if inBase[sha] {
-			return sha, nil
+			common = append(common, sha)
+		}
+	}
+	// The merge base is a common ancestor that no other common ancestor
+	// descends from. Walk order alone doesn't find it: a shorter path can
+	// reach an older one first.
+	for _, c := range common {
+		best := true
+		for _, d := range common {
+			if d != c && slices.Contains(f.history(d), c) {
+				best = false
+				break
+			}
+		}
+		if best {
+			return c, nil
 		}
 	}
 	return "", nil
 }
 
 func (f *FakeDriver) IsAncestor(ctx context.Context, _, _, ancestor, descendant string) (bool, error) {
-	if err := f.enter(ctx, Call{Method: "IsAncestor", SHA: ancestor, Head: descendant}); err != nil {
+	if err := f.enter(ctx, Call{Method: "IsAncestor", Ref: ancestor, Head: descendant}); err != nil {
 		return false, err
 	}
 	defer f.mu.Unlock()
@@ -446,7 +462,7 @@ func (f *FakeDriver) RemoveLabel(ctx context.Context, _, _ string, prNumber int,
 }
 
 func (f *FakeDriver) ListPRFiles(ctx context.Context, _, _ string, pr forge.PRInfo) ([]forge.PRFile, error) {
-	if err := f.enter(ctx, Call{Method: "ListPRFiles", PR: pr.Number, SHA: pr.HeadSHA}); err != nil {
+	if err := f.enter(ctx, Call{Method: "ListPRFiles", PR: pr.Number, Ref: pr.HeadSHA}); err != nil {
 		return nil, err
 	}
 	defer f.mu.Unlock()
@@ -454,7 +470,7 @@ func (f *FakeDriver) ListPRFiles(ctx context.Context, _, _ string, pr forge.PRIn
 }
 
 func (f *FakeDriver) FileContent(ctx context.Context, _, _, ref string) ([]byte, error) {
-	if err := f.enter(ctx, Call{Method: "FileContent", SHA: ref}); err != nil {
+	if err := f.enter(ctx, Call{Method: "FileContent", Ref: ref}); err != nil {
 		return nil, err
 	}
 	defer f.mu.Unlock()
@@ -466,7 +482,7 @@ func (f *FakeDriver) FileContent(ctx context.Context, _, _, ref string) ([]byte,
 }
 
 func (f *FakeDriver) FileAtRef(ctx context.Context, _, _, path, ref string) ([]byte, bool, error) {
-	if err := f.enter(ctx, Call{Method: "FileAtRef", SHA: ref, Path: path}); err != nil {
+	if err := f.enter(ctx, Call{Method: "FileAtRef", Ref: ref, Path: path}); err != nil {
 		return nil, false, err
 	}
 	defer f.mu.Unlock()

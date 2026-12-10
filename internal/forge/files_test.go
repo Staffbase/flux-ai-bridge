@@ -145,8 +145,8 @@ func TestBaseFileResourceIDs(t *testing.T) {
 		Trees: map[string]map[string]string{"base-sha": {"policies/p.yaml": "hello"}},
 	})
 	fake.SetHook(func(_ context.Context, call forgetest.Call) error {
-		if call.Method == "FileAtRef" && call.SHA != "base-sha" {
-			t.Errorf("expected ref=base-sha, got %q", call.SHA)
+		if call.Method == "FileAtRef" && call.Ref != "base-sha" {
+			t.Errorf("expected ref=base-sha, got %q", call.Ref)
 		}
 		return nil
 	})

@@ -125,8 +125,8 @@ type Commenter struct {
 	prsForCommitSF singleflight.Group
 }
 
-// Options configures Commenter behavior. Auth lives in AuthConfig; this
-// struct holds runtime knobs that don't touch credentials.
+// Options configures Commenter behavior: runtime knobs only. Credentials
+// belong to the Driver.
 type Options struct {
 	// KeepCommentHistory disables the delete-prior-marker-comments step.
 	// Each analysis is posted as a new comment; the PR accumulates a trail.
