@@ -77,7 +77,11 @@ flux-ai-bridge/
 │   │   └── openai.go             # OpenAI-compatible implementation (Ollama / vLLM / Azure / OpenAI)
 │   ├── forge/
 │   │   ├── forge.go              # Driver interface, PR/comment types, rate-limit and not-found errors
-│   │   ├── commenter.go          # Find PR by commit SHA, post/update comment, labels (forge-neutral)
+│   │   ├── commenter.go          # Commenter: options, identity, shared cache helpers (forge-neutral)
+│   │   ├── prlookup.go           # Find the PRs behind a commit (direct + merge-parent walk, deployed heads)
+│   │   ├── comments.go           # Sticky per-Kustomization comment: post, swap, remove
+│   │   ├── labels.go             # Outcome labels: reconcile, lock, cooldown
+│   │   ├── files.go              # PR files and their resource IDs
 │   │   ├── httputil.go           # Redirect guard + request counter every driver shares
 │   │   ├── forgetest/            # In-memory FakeDriver + the contract suite every driver must pass
 │   │   └── github/
