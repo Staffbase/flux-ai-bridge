@@ -12,27 +12,18 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-// Package github wraps the go-github client with GitHub App authentication
-// and exposes only the methods the processor needs. PAT auth was removed
-// in favour of App-only: bridge installs are expected to authenticate as
-// an installed GitHub App (so they get bounded permissions, no per-user
-// PAT rotation, and bot-style comment attribution).
-package github
+package forge
 
 import (
 	"cmp"
 	"context"
 	"crypto/sha256"
-	"encoding/base64"
 	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
 	"hash/fnv"
 	"log/slog"
-	"net/http"
-	"net/url"
-	"os"
 	"strconv"
 	"strings"
 	"sync"
@@ -40,8 +31,6 @@ import (
 	"time"
 	"unicode/utf8"
 
-	"github.com/bradleyfalzon/ghinstallation/v2"
-	gh "github.com/google/go-github/v62/github"
 	"github.com/staffbase/flux-ai-bridge/internal/fetchcache"
 	"github.com/staffbase/flux-ai-bridge/internal/lifecycle"
 	"github.com/staffbase/flux-ai-bridge/internal/markdown"
@@ -110,12 +99,9 @@ func commentKeyOf(body string) string {
 }
 
 type Commenter struct {
-	client *gh.Client
-	// appClient authenticates with the App JWT instead of the installation
-	// token. It serves the App-level endpoints (GET /app) only.
-	appClient *gh.Client
+	driver Driver
 	// botLogin is the login the bridge's comments are authored by
-	// (`<app-slug>[bot]`), set by ResolveAppIdentity. Empty until then, or
+	// (`<app-slug>[bot]`), set by ResolveIdentity. Empty until then, or
 	// while the lookup fails; see appIdentity and isBridgeComment.
 	botLogin atomic.Pointer[string]
 	// keepHistory, when true, makes PostOrUpdateComment skip the delete-prior
@@ -143,8 +129,8 @@ type Commenter struct {
 	prsForCommitTTL time.Duration
 	// blobParser extracts the declared Kubernetes resource IDs from a PR
 	// file's raw bytes. Injected (rather than imported) to avoid a github →
-	// processor dependency. BlobResourceIDs caches its OUTPUT, so the raw
-	// manifest bytes never enter the fetchcache/Redis. nil → BlobResourceIDs
+	// processor dependency. FileResourceIDs caches its OUTPUT, so the raw
+	// manifest bytes never enter the fetchcache/Redis. nil → FileResourceIDs
 	// errors (a misconfiguration; main.go always wires it).
 	blobParser func([]byte) []string
 	// commitTTL bounds the otherwise-immutable commit-parents cache so the
@@ -234,8 +220,8 @@ type Options struct {
 	PRsForCommitTTL time.Duration
 	// BlobResourceParser extracts the declared Kubernetes resource IDs from a
 	// PR file's raw bytes (main.go wires processor.ResourceIDsFromYAML). It's
-	// what lets BlobResourceIDs cache the small, non-sensitive ID list instead
-	// of the raw manifest. Required for BlobResourceIDs to function.
+	// what lets FileResourceIDs cache the small, non-sensitive ID list instead
+	// of the raw manifest. Required for FileResourceIDs to function.
 	BlobResourceParser func([]byte) []string
 	// CommitTTL bounds the commit-parents cache. Commit metadata is immutable
 	// so this only caps unbounded growth (the merge-parent walk caches every
@@ -254,81 +240,8 @@ type Options struct {
 	InstanceID string
 }
 
-// AuthConfig collects the GitHub App credentials. Exactly one of
-// AppPrivateKeyPEM or AppPrivateKeyFile must be set; the other two ID
-// fields are always required.
-type AuthConfig struct {
-	AppID             int64  // GitHub App ID (numeric)
-	AppPrivateKeyFile string // Path to the App's PEM private key
-	AppPrivateKeyPEM  string // PEM contents inlined directly
-	BaseURL           string // GitHub Enterprise / mock — empty = api.github.com
-	InstallationID    int64  // Installation ID for the target org/user
-}
-
-// AuthFromEnv reads the standard GitHub App env vars used by main.go.
-// Returns a config the caller hands to NewCommenter. githubAPIURL routes
-// requests at GitHub Enterprise / mock-github when non-empty.
-func AuthFromEnv(githubAPIURL string) (AuthConfig, error) {
-	cfg := AuthConfig{BaseURL: githubAPIURL}
-	if v := os.Getenv("GITHUB_APP_ID"); v != "" {
-		id, err := parseInt64(v)
-		if err != nil {
-			return cfg, fmt.Errorf("GITHUB_APP_ID: %w", err)
-		}
-		cfg.AppID = id
-	}
-	if v := os.Getenv("GITHUB_APP_INSTALLATION_ID"); v != "" {
-		id, err := parseInt64(v)
-		if err != nil {
-			return cfg, fmt.Errorf("GITHUB_APP_INSTALLATION_ID: %w", err)
-		}
-		cfg.InstallationID = id
-	}
-	cfg.AppPrivateKeyPEM = os.Getenv("GITHUB_APP_PRIVATE_KEY")
-	cfg.AppPrivateKeyFile = os.Getenv("GITHUB_APP_PRIVATE_KEY_FILE")
-	return cfg, nil
-}
-
-// validate ensures all required App fields are present.
-func (c AuthConfig) validate() error {
-	if c.AppID == 0 || c.InstallationID == 0 || (c.AppPrivateKeyPEM == "" && c.AppPrivateKeyFile == "") {
-		return fmt.Errorf("GitHub App config incomplete: need GITHUB_APP_ID + GITHUB_APP_INSTALLATION_ID + GITHUB_APP_PRIVATE_KEY (or _FILE)")
-	}
-	return nil
-}
-
-// NewCommenter constructs a Commenter using GitHub App auth. The PEM is
-// parsed eagerly by ghinstallation, so misconfigured keys fail at startup
-// rather than at first API call.
-func NewCommenter(cfg AuthConfig, opts Options) (*Commenter, error) {
-	if err := cfg.validate(); err != nil {
-		return nil, err
-	}
-	tr, appTr, err := newAppTransport(cfg)
-	if err != nil {
-		return nil, fmt.Errorf("github app transport: %w", err)
-	}
-	httpClient := &http.Client{Transport: tr, Timeout: requestTimeout, CheckRedirect: sameOriginRedirect}
-	ghClient := gh.NewClient(httpClient)
-	appClient := gh.NewClient(&http.Client{Transport: appTr, Timeout: requestTimeout, CheckRedirect: sameOriginRedirect})
-	if cfg.BaseURL != "" {
-		var err error
-		ghClient, err = ghClient.WithEnterpriseURLs(cfg.BaseURL, cfg.BaseURL)
-		if err != nil {
-			return nil, fmt.Errorf("github client with enterprise urls: %w", err)
-		}
-		appClient, err = appClient.WithEnterpriseURLs(cfg.BaseURL, cfg.BaseURL)
-		if err != nil {
-			return nil, fmt.Errorf("github app client with enterprise urls: %w", err)
-		}
-		// ghinstallation's installation-token refresh goes to api.github.com
-		// by default. Point it at the SAME normalized REST root go-github
-		// uses (WithEnterpriseURLs appends /api/v3/ for a bare GHE host) —
-		// real GHE serves /app/installations/{id}/access_tokens under
-		// /api/v3 too, so a raw host here would 404 token issuance while
-		// REST calls succeed.
-		tr.BaseURL = strings.TrimSuffix(ghClient.BaseURL.String(), "/")
-	}
+// NewCommenter constructs a Commenter on top of a forge driver.
+func NewCommenter(driver Driver, opts Options) *Commenter {
 	cache := opts.Cache
 	if cache == nil {
 		cache = fetchcache.Disabled()
@@ -354,8 +267,7 @@ func NewCommenter(cfg AuthConfig, opts Options) (*Commenter, error) {
 		commitTTL = defaultCommitTTL
 	}
 	return &Commenter{
-		client:          ghClient,
-		appClient:       appClient,
+		driver:          driver,
 		keepHistory:     opts.KeepCommentHistory,
 		instanceID:      opts.InstanceID,
 		cache:           cache,
@@ -367,27 +279,7 @@ func NewCommenter(cfg AuthConfig, opts Options) (*Commenter, error) {
 		labelFailure:    cmp.Or(opts.PRLabelFailure, DefaultPRLabelFailure),
 		labelWarning:    cmp.Or(opts.PRLabelWarning, DefaultPRLabelWarning),
 		postLocks:       make(map[string]*sync.Mutex),
-	}, nil
-}
-
-// maxRedirects matches net/http's default redirect limit.
-const maxRedirects = 10
-
-// sameOriginRedirect refuses a redirect that leaves the origin (scheme, host
-// and port) of the original request. net/http drops the Authorization header
-// on such a hop, but ghinstallation sets it again in RoundTrip for every
-// request, so following the redirect would hand the installation token to
-// the other origin.
-func sameOriginRedirect(req *http.Request, via []*http.Request) error {
-	if len(via) >= maxRedirects {
-		return fmt.Errorf("stopped after %d redirects", maxRedirects)
 	}
-	orig := via[0].URL
-	if req.URL.Scheme != orig.Scheme || req.URL.Host != orig.Host {
-		return fmt.Errorf("refusing redirect from %s://%s to another origin %s://%s",
-			orig.Scheme, orig.Host, req.URL.Scheme, req.URL.Host)
-	}
-	return nil
 }
 
 // lockForScope returns the per-(namespace, name) mutex used to serialize
@@ -415,46 +307,7 @@ func (c *Commenter) lockForPRLabels(owner, repo string, prNumber int) *sync.Mute
 	return &c.labelLocks[h.Sum32()%uint32(len(c.labelLocks))]
 }
 
-// countingTransport wraps an http.RoundTripper to count every request sent
-// to GitHub. It sits at the BASE of the ghinstallation transport (rather than
-// wrapping it) so it observes not just the high-level API calls but also the
-// App installation-token refreshes ghinstallation issues internally — i.e.
-// every actual HTTP request to GitHub, which is what the rate limit counts.
-type countingTransport struct {
-	base http.RoundTripper
-}
-
-func (t *countingTransport) RoundTrip(req *http.Request) (*http.Response, error) {
-	resp, err := t.base.RoundTrip(req)
-	status := "error" // transport-level failure: no response (DNS, reset, timeout)
-	if resp != nil {
-		status = strconv.Itoa(resp.StatusCode)
-	}
-	metrics.GitHubAPIRequests.WithLabelValues(req.Method, status).Inc()
-	return resp, err
-}
-
-// newAppTransport returns the installation-token transport the commenter's
-// API calls use, and the App JWT transport it is built on (for the App-level
-// endpoints, such as GET /app).
-func newAppTransport(cfg AuthConfig) (*ghinstallation.Transport, *ghinstallation.AppsTransport, error) {
-	var (
-		appTr *ghinstallation.AppsTransport
-		err   error
-	)
-	base := &countingTransport{base: http.DefaultTransport}
-	if cfg.AppPrivateKeyFile != "" {
-		appTr, err = ghinstallation.NewAppsTransportKeyFromFile(base, cfg.AppID, cfg.AppPrivateKeyFile)
-	} else {
-		appTr, err = ghinstallation.NewAppsTransport(base, cfg.AppID, []byte(cfg.AppPrivateKeyPEM))
-	}
-	if err != nil {
-		return nil, nil, err
-	}
-	return ghinstallation.NewFromAppsTransport(appTr, cfg.InstallationID), appTr, nil
-}
-
-// ResolveAppIdentity looks up the App the bridge authenticates as (GET /app,
+// ResolveIdentity looks up the App the bridge authenticates as (GET /app,
 // with the App JWT — no extra permission needed) and remembers the login its
 // comments are authored by, `<slug>[bot]`. From then on only comments by that
 // login count as the bridge's own (see isBridgeComment), so another App's
@@ -464,165 +317,22 @@ func newAppTransport(cfg AuthConfig) (*ghinstallation.Transport, *ghinstallation
 // logs and carries on rather than blocking startup on it. Every comment
 // operation that needs the identity then retries the lookup, and fails
 // (editing and deleting no comment) while it still fails; see appIdentity.
-func (c *Commenter) ResolveAppIdentity(ctx context.Context) error {
-	app, resp, err := c.appClient.Apps.Get(ctx, "")
-	recordRateLimit(resp, err)
+func (c *Commenter) ResolveIdentity(ctx context.Context) error {
+	login, err := c.driver.Identity(ctx)
 	if err != nil {
-		return fmt.Errorf("get app: %w", err)
+		return err
 	}
-	slug := app.GetSlug()
-	if slug == "" {
-		return errors.New("get app: response has no slug")
-	}
-	login := slug + "[bot]"
 	c.botLogin.Store(&login)
 	return nil
 }
 
 // BotLogin returns the login the bridge's comments are authored by, or ""
-// while ResolveAppIdentity hasn't succeeded.
+// while ResolveIdentity hasn't succeeded.
 func (c *Commenter) BotLogin() string {
 	if p := c.botLogin.Load(); p != nil {
 		return *p
 	}
 	return ""
-}
-
-func parseInt64(s string) (int64, error) {
-	return strconv.ParseInt(strings.TrimSpace(s), 10, 64)
-}
-
-// recordRateLimit pulls the rate-limit headers from a go-github response and
-// classifies errors into two buckets so quota alerts don't false-positive on
-// auth issues (and vice versa):
-//
-//   - flux_ai_bridge_github_rate_limit_hits_total — bumped when err is a
-//     *github.RateLimitError (primary) or *github.AbuseRateLimitError
-//     (secondary / abuse).
-//   - flux_ai_bridge_github_auth_failures_total — bumped on any other
-//     401/403 (revoked PAT, uninstalled App, etc.). go-github surfaces
-//     401/403 as a *github.ErrorResponse — err is non-nil but represents
-//     the authoritative auth failure, so we count it.
-//
-// Called from every API method so the remaining-quota gauge reflects the
-// most recent observation, regardless of error.
-func recordRateLimit(resp *gh.Response, err error) {
-	if resp == nil {
-		// Some go-github errors (e.g. transport-level) come back with a nil
-		// Response; we still want to classify the error type if possible.
-		if err != nil && isRateLimitError(err) {
-			metrics.GitHubRateLimitHits.Inc()
-		}
-		return
-	}
-	// Only responses that carry rate-limit headers update the gauge; go-github
-	// leaves Rate zeroed otherwise (e.g. a 502 from GitHub's edge), and
-	// recording that 0 fires a false "quota exhausted" alert.
-	if resp.Rate.Limit > 0 {
-		metrics.GitHubRateLimitRemaining.Set(float64(resp.Rate.Remaining))
-	}
-	if err != nil && isRateLimitError(err) {
-		metrics.GitHubRateLimitHits.Inc()
-		return
-	}
-	if resp.StatusCode == 401 || resp.StatusCode == 403 {
-		metrics.GitHubAuthFailures.Inc()
-	}
-}
-
-// isRateLimitError matches go-github's two typed rate-limit errors. Both
-// are unwrap-safe with errors.As, so wrapped errors from callers still
-// classify correctly.
-func isRateLimitError(err error) bool {
-	var rateLimitErr *gh.RateLimitError
-	var abuseLimitErr *gh.AbuseRateLimitError
-	return errors.As(err, &rateLimitErr) || errors.As(err, &abuseLimitErr)
-}
-
-// IsRateLimit reports whether err is a GitHub primary or secondary rate-limit
-// error, even when wrapped through several layers of `fmt.Errorf("...: %w", …)`.
-// Exposed so callers (the webhook handler, the processor) can short-circuit
-// without retrying — re-firing the same SHA at a rate-limited GitHub only
-// extends the cooldown. The processor holds the dedupe entry for
-// RateLimitCooldown(err) so Flux's reconcile-interval re-fires don't keep
-// hammering, then lets the next event retry.
-func IsRateLimit(err error) bool {
-	return isRateLimitError(err)
-}
-
-// Rate-limit cooldown bounds. Secondary limits without a Retry-After ask
-// clients to wait "at least a minute" and back off further on repeats.
-// maxRateLimitCooldown must not exceed dedupe.MaxCooldown, which caps the
-// cooldown the processor stores.
-const (
-	minRateLimitCooldown     = time.Minute
-	maxRateLimitCooldown     = time.Hour
-	defaultRateLimitCooldown = 10 * time.Minute
-)
-
-// RateLimitCooldown returns how long to stop retrying after err: the
-// secondary limit's Retry-After, or the time until the primary limit resets,
-// clamped to [1m, 1h]; 10m when GitHub gave no hint. 0 if err is not a rate
-// limit.
-func RateLimitCooldown(err error) time.Duration {
-	var d time.Duration
-	var rateLimitErr *gh.RateLimitError
-	var abuseLimitErr *gh.AbuseRateLimitError
-	var labelCooldownErr *PRLabelCooldownError
-	switch {
-	case errors.As(err, &labelCooldownErr):
-		d = labelCooldownErr.Remaining
-	case errors.As(err, &abuseLimitErr):
-		if abuseLimitErr.RetryAfter != nil {
-			d = *abuseLimitErr.RetryAfter
-		}
-	case errors.As(err, &rateLimitErr):
-		if !rateLimitErr.Rate.Reset.IsZero() {
-			d = time.Until(rateLimitErr.Rate.Reset.Time)
-		}
-	default:
-		return 0
-	}
-	if d <= 0 {
-		d = defaultRateLimitCooldown
-	}
-	return min(max(d, minRateLimitCooldown), maxRateLimitCooldown)
-}
-
-// PRInfo is the minimum the bridge needs to know about a found pull request.
-// Labels carries the PR's GitHub labels so the processor can apply the
-// required-labels gate (config.prFilter.requiredLabels) without a second
-// round-trip.
-type PRInfo struct {
-	Labels []string
-	Merged bool
-	Number int
-	State  string // "open" or "closed"
-	// HeadSHA is the PR's own head commit. It is the dedup identity for
-	// per-PR analysis: a PR is analysed once per HeadSHA, so unrelated
-	// advances of the Flux source branch don't trigger re-analysis. Empty
-	// when the GitHub API didn't surface a head (shouldn't happen for the
-	// list-by-commit path, which always returns full PR objects).
-	HeadSHA string
-	// BaseSHA is the commit the PR targets (its base branch tip). Used to
-	// fetch a changed file's BEFORE-state so an in-place resource removal (a
-	// manifest commented out / a YAML doc deleted from a still-present file)
-	// can be diffed against the head version. Empty when the API didn't
-	// surface a base.
-	BaseSHA string
-	// Epoch tells apart visits to the same head: the processor sets it when
-	// the PR returns to a head it had left (a force-push back), so that visit
-	// is analysed afresh. Empty for a head's first visit. Not cached.
-	Epoch string `json:"-"`
-}
-
-// AdmissionKey is the head identity the dedupe records of this PR are keyed
-// by: the head SHA, plus the epoch when the PR returned to the head.
-func (pr PRInfo) AdmissionKey() string {
-	if pr.Epoch == "" {
-		return pr.HeadSHA
-	}
-	return pr.HeadSHA + "@" + pr.Epoch
 }
 
 // defaultParentWalkDepth caps the parent chain when no override is set.
@@ -921,16 +631,11 @@ func (c *Commenter) keepDeployedHeads(ctx context.Context, owner, repo, sha stri
 func (c *Commenter) headInRevision(ctx context.Context, owner, repo, head, revision string) (bool, error) {
 	cacheKey := repoKey("head-in-rev", owner, repo, strings.ToLower(head), strings.ToLower(revision))
 	val, err := c.cachedString(ctx, cacheKey, "head_in_rev", c.commitTTL, func() (string, error) {
-		// One commit per page keeps the response small; status is present
-		// regardless.
-		cmpRes, resp, err := c.client.Repositories.CompareCommits(ctx, owner, repo, head, revision, &gh.ListOptions{PerPage: 1})
-		recordRateLimit(resp, err)
+		in, err := c.driver.IsAncestor(ctx, owner, repo, head, revision)
 		if err != nil {
 			return "", fmt.Errorf("compare %s...%s: %w", head, revision, err)
 		}
-		// "ahead": revision has head plus more commits; "identical": the same
-		// commit. "behind" and "diverged" mean head has commits revision lacks.
-		if cmpRes.GetStatus() == "ahead" || cmpRes.GetStatus() == "identical" {
+		if in {
 			return "1", nil
 		}
 		return "0", nil
@@ -987,42 +692,9 @@ func (c *Commenter) listPRsForCommit(ctx context.Context, owner, repo, sha strin
 		metrics.FetchCacheMisses.WithLabelValues("prs_for_commit").Inc()
 	}
 	fetchedAt := time.Now()
-	// Paginate: a single commit can be the head of arbitrarily many PRs
-	// (cherry-pick targets, dependabot batches, autodev fanouts). The
-	// default page size is 30 — without an explicit loop we'd silently
-	// truncate, which produces "phantom missing PR" symptoms downstream
-	// in the parent-walk + inventory filter.
-	opt := &gh.ListOptions{PerPage: 100}
-	var out []PRInfo
-	for {
-		prs, resp, err := c.client.PullRequests.ListPullRequestsWithCommit(ctx, owner, repo, sha, opt)
-		recordRateLimit(resp, err)
-		if err != nil {
-			return nil, fmt.Errorf("list pull requests with commit: %w", err)
-		}
-		for _, pr := range prs {
-			labels := make([]string, 0, len(pr.Labels))
-			for _, l := range pr.Labels {
-				if name := l.GetName(); name != "" {
-					labels = append(labels, name)
-				}
-			}
-			out = append(out, PRInfo{
-				Labels: labels,
-				// List-form PR objects (GET /commits/{sha}/pulls) carry
-				// merged_at but never the `merged` boolean, so GetMerged()
-				// would be false even for merged PRs. Derive it.
-				Merged:  pr.MergedAt != nil,
-				Number:  pr.GetNumber(),
-				State:   pr.GetState(),
-				HeadSHA: pr.GetHead().GetSHA(),
-				BaseSHA: pr.GetBase().GetSHA(),
-			})
-		}
-		if resp == nil || resp.NextPage == 0 {
-			break
-		}
-		opt.Page = resp.NextPage
+	out, err := c.driver.ListPRsForCommit(ctx, owner, repo, sha)
+	if err != nil {
+		return nil, fmt.Errorf("list pull requests with commit: %w", err)
 	}
 	if c.prsForCommitTTL > 0 {
 		// Cache the result — INCLUDING the empty case. The direct lookup of a
@@ -1131,16 +803,13 @@ func (c *Commenter) defaultBranchMergeBase(ctx context.Context, owner, repo, sha
 				"owner", owner, "repo", repo, "error", err.Error())
 			return "", nil
 		}
-		// One commit per page keeps the response small; merge_base_commit is
-		// present regardless.
-		cmpRes, resp, err := c.client.Repositories.CompareCommits(ctx, owner, repo, branch, sha, &gh.ListOptions{PerPage: 1})
-		recordRateLimit(resp, err)
+		base, err := c.driver.MergeBase(ctx, owner, repo, branch, sha)
 		if err != nil {
 			slog.Default().Debug("parent walk: no merge base with the default branch; walking without a stop",
 				"owner", owner, "repo", repo, "branch", branch, "sha", sha, "error", err.Error())
 			return "", nil
 		}
-		return cmpRes.GetMergeBaseCommit().GetSHA(), nil
+		return base, nil
 	})
 	return base
 }
@@ -1149,12 +818,10 @@ func (c *Commenter) defaultBranchMergeBase(ctx context.Context, owner, repo, sha
 // commit TTL (it changes rarely, and a stale name only weakens the walk stop).
 func (c *Commenter) defaultBranch(ctx context.Context, owner, repo string) (string, error) {
 	return c.cachedString(ctx, repoKey("default-branch", owner, repo), "default_branch", c.commitTTL, func() (string, error) {
-		r, resp, err := c.client.Repositories.Get(ctx, owner, repo)
-		recordRateLimit(resp, err)
+		branch, err := c.driver.DefaultBranch(ctx, owner, repo)
 		if err != nil {
 			return "", err
 		}
-		branch := r.GetDefaultBranch()
 		if branch == "" {
 			return "", errors.New("repository reports no default branch")
 		}
@@ -1176,16 +843,7 @@ func (c *Commenter) getCommitParents(ctx context.Context, owner, repo, sha strin
 	// Immutable data, but TTL-bounded so the walk's ancestors don't
 	// accumulate forever in Redis (see commitTTL / defaultCommitTTL).
 	return cachedJSON(ctx, c.cache, repoKey("commit", owner, repo, sha), "commit", c.commitTTL, nil, func() ([]string, error) {
-		commit, resp, err := c.client.Repositories.GetCommit(ctx, owner, repo, sha, nil)
-		recordRateLimit(resp, err)
-		if err != nil {
-			return nil, err
-		}
-		parents := make([]string, 0, len(commit.Parents))
-		for _, p := range commit.Parents {
-			parents = append(parents, p.GetSHA())
-		}
-		return parents, nil
+		return c.driver.CommitParents(ctx, owner, repo, sha)
 	})
 }
 
@@ -1242,9 +900,7 @@ func (c *Commenter) PostOrUpdateCommentKeyed(ctx context.Context, owner, repo, k
 	if c.keepHistory {
 		// History mode: always append a fresh comment, never edit or delete,
 		// so the PR keeps the full chronological trail of analyses.
-		_, resp, err := c.client.Issues.CreateComment(ctx, owner, repo, prNumber, &gh.IssueComment{Body: gh.String(commentBody)})
-		recordRateLimit(resp, err)
-		if err != nil {
+		if _, err := c.driver.CreateComment(ctx, owner, repo, prNumber, commentBody); err != nil {
 			return fmt.Errorf("create comment: %w", err)
 		}
 		return nil
@@ -1345,12 +1001,12 @@ func (c *Commenter) PostOrUpdateCommentKeyed(ctx context.Context, owner, repo, k
 	// Newest = highest ID (GitHub issue-comment IDs are monotonic).
 	keep := mine[0]
 	for _, cm := range mine[1:] {
-		if cm.GetID() > keep.GetID() {
+		if cm.ID > keep.ID {
 			keep = cm
 		}
 	}
 
-	if keep.GetBody() == commentBody || commentKeyOf(keep.GetBody()) == hash {
+	if keep.Body == commentBody || commentKeyOf(keep.Body) == hash {
 		// Already correct — the cache was merely cold. The first clause
 		// matches byte-identical bodies; the second recovers the stability
 		// key from the comment's own hidden marker, so an unchanged STATE
@@ -1362,13 +1018,13 @@ func (c *Commenter) PostOrUpdateCommentKeyed(ctx context.Context, owner, repo, k
 		// the cache stays cold so the next post re-sweeps.
 		var older []int64
 		for _, cm := range mine {
-			if cm.GetID() != keep.GetID() {
-				older = append(older, cm.GetID())
+			if cm.ID != keep.ID {
+				older = append(older, cm.ID)
 			}
 		}
 		if c.sweepComments(ctx, owner, repo, prNumber, older,
 			"duplicate PR comment delete failed; cache left cold so the next post re-sweeps") {
-			c.cache.Put(ctx, cacheKey, encodeLastComment(keep.GetID(), hash), 0)
+			c.cache.Put(ctx, cacheKey, encodeLastComment(keep.ID, hash), 0)
 		}
 		return nil
 	}
@@ -1390,7 +1046,7 @@ func (c *Commenter) PostOrUpdateCommentKeyed(ctx context.Context, owner, repo, k
 	defer cancel()
 	prior := make([]int64, 0, len(mine))
 	for _, cm := range mine {
-		prior = append(prior, cm.GetID())
+		prior = append(prior, cm.ID)
 	}
 	if c.sweepComments(cctx, owner, repo, prNumber, prior,
 		"prior PR comment delete failed during sweep; cache left cold so the next post re-sweeps") {
@@ -1437,9 +1093,7 @@ func (c *Commenter) CommentCurrent(ctx context.Context, owner, repo, kustomizati
 // the next post then reports). Any other failure counts as present, so a
 // GitHub hiccup doesn't re-run the analysis of an unchanged state.
 func (c *Commenter) commentDeleted(ctx context.Context, owner, repo string, prNumber int, id int64) bool {
-	_, resp, err := c.client.Issues.GetComment(ctx, owner, repo, id)
-	recordRateLimit(resp, err)
-	if !isNotFound(resp, err) {
+	if err := c.driver.GetComment(ctx, owner, repo, id); !errors.Is(err, ErrNotFound) {
 		return false
 	}
 	slog.Default().Info("bridge PR comment was deleted on GitHub; it will be posted again",
@@ -1527,7 +1181,7 @@ func (c *Commenter) RemoveComment(ctx context.Context, owner, repo, kustomizatio
 			return err
 		}
 		for _, cm := range mine {
-			ids = append(ids, cm.GetID())
+			ids = append(ids, cm.ID)
 		}
 	}
 	// Drop the record before deleting: if the "no comment" record below
@@ -1556,7 +1210,7 @@ func (c *Commenter) appIdentity(ctx context.Context) (string, error) {
 	if login := c.BotLogin(); login != "" {
 		return login, nil
 	}
-	if err := c.ResolveAppIdentity(ctx); err != nil {
+	if err := c.ResolveIdentity(ctx); err != nil {
 		return "", fmt.Errorf("GitHub App identity unknown, so the bridge's comments can't be recognised: %w", err)
 	}
 	return c.BotLogin(), nil
@@ -1564,29 +1218,22 @@ func (c *Commenter) appIdentity(ctx context.Context) (string, error) {
 
 // listScopedComments returns the bridge's comments for one scope's marker on a
 // PR, across all pages. It fails while the App's identity is unknown.
-func (c *Commenter) listScopedComments(ctx context.Context, owner, repo string, prNumber int, marker string) ([]*gh.IssueComment, error) {
-	var mine []*gh.IssueComment
+func (c *Commenter) listScopedComments(ctx context.Context, owner, repo string, prNumber int, marker string) ([]Comment, error) {
 	botLogin, err := c.appIdentity(ctx)
 	if err != nil {
 		return nil, err
 	}
-	opt := &gh.IssueListCommentsOptions{ListOptions: gh.ListOptions{PerPage: 100}}
-	for {
-		comments, resp, err := c.client.Issues.ListComments(ctx, owner, repo, prNumber, opt)
-		recordRateLimit(resp, err)
-		if err != nil {
-			return nil, fmt.Errorf("list comments: %w", err)
-		}
-		for _, comment := range comments {
-			if isBridgeComment(comment, marker, botLogin) {
-				mine = append(mine, comment)
-			}
-		}
-		if resp == nil || resp.NextPage == 0 {
-			return mine, nil
-		}
-		opt.Page = resp.NextPage
+	comments, err := c.driver.ListComments(ctx, owner, repo, prNumber)
+	if err != nil {
+		return nil, fmt.Errorf("list comments: %w", err)
 	}
+	var mine []Comment
+	for _, comment := range comments {
+		if isBridgeComment(comment, marker, botLogin) {
+			mine = append(mine, comment)
+		}
+	}
+	return mine, nil
 }
 
 // maxCommentRunes keeps comment bodies under GitHub's 65,536-character limit,
@@ -1628,19 +1275,20 @@ func truncateComment(body string) string {
 // also claim — and delete — a user's comment that quotes the marker, or one
 // whose text echoes it further down.
 //
-// botLogin is the App's bot login (`<slug>[bot]`, see ResolveAppIdentity).
-// The author must be that login (GitHub logins are case-insensitive), so
-// another bot or App posting a copied marker isn't mistaken for the bridge.
-// An empty botLogin (identity unknown) matches nothing: no author can be
-// confirmed.
-func isBridgeComment(comment *gh.IssueComment, marker, botLogin string) bool {
-	if botLogin == "" || comment.GetUser().GetType() == "User" {
+// botLogin is the App's bot login (`<slug>[bot]`, see ResolveIdentity).
+// The author must be that login (logins are case-insensitive), so another
+// bot or App posting a copied marker isn't mistaken for the bridge. An empty
+// botLogin (identity unknown) matches nothing: no author can be confirmed,
+// and neither can a comment without an Author (the driver leaves it empty
+// for authors that can't be the bridge, such as human accounts).
+func isBridgeComment(comment Comment, marker, botLogin string) bool {
+	if botLogin == "" || comment.Author == "" {
 		return false
 	}
-	if !strings.EqualFold(comment.GetUser().GetLogin(), botLogin) {
+	if !strings.EqualFold(comment.Author, botLogin) {
 		return false
 	}
-	return strings.HasPrefix(comment.GetBody(), marker+"\n")
+	return strings.HasPrefix(comment.Body, marker+"\n")
 }
 
 // cleanupTimeout bounds the deletes that follow a successful create.
@@ -1708,12 +1356,11 @@ func (c *Commenter) createComment(ctx context.Context, owner, repo string, prNum
 	if err := c.cache.Delete(ctx, cacheKey); err != nil {
 		return 0, fmt.Errorf("drop comment record before posting: %w", err)
 	}
-	newComment, resp, err := c.client.Issues.CreateComment(ctx, owner, repo, prNumber, &gh.IssueComment{Body: gh.String(commentBody)})
-	recordRateLimit(resp, err)
+	id, err := c.driver.CreateComment(ctx, owner, repo, prNumber, commentBody)
 	if err != nil {
 		return 0, fmt.Errorf("create comment: %w", err)
 	}
-	return newComment.GetID(), nil
+	return id, nil
 }
 
 // recordComment records the comment now live for this scope (its ID + body
@@ -1785,16 +1432,6 @@ var ErrPRLabelsLocked = errors.New("PR labels are being reconciled by another re
 // outcome describes a commit the PR doesn't carry, so there is nothing to
 // retry; the current head's own events label it.
 var ErrPRHeadMoved = errors.New("PR head moved past the analysed commit")
-
-// PRLabelCooldownError reports that SetPRLabels wrote nothing because an
-// earlier label reconcile for the PR hit a GitHub rate limit whose cooldown
-// hasn't ended. RateLimitCooldown reads Remaining from it, so a caller backs
-// off as it would for the rate limit itself.
-type PRLabelCooldownError struct{ Remaining time.Duration }
-
-func (e *PRLabelCooldownError) Error() string {
-	return fmt.Sprintf("PR labels cooling down after a GitHub rate limit (%s left)", e.Remaining.Round(time.Second))
-}
 
 // Outcome is the bridge's classification of a Kustomization analysis.
 // Mirrors the marker emoji vocabulary in processor.buildKstatusBody
@@ -2009,9 +1646,7 @@ func (c *Commenter) SetPRLabels(ctx context.Context, owner, repo string, prNumbe
 		return fmt.Errorf("drop label outcome record before reconciling: %w", err)
 	}
 	if len(add) > 0 {
-		_, resp, err := c.client.Issues.AddLabelsToIssue(ctx, owner, repo, prNumber, add)
-		recordRateLimit(resp, err)
-		if err != nil {
+		if err := c.driver.AddLabels(ctx, owner, repo, prNumber, add); err != nil {
 			return fmt.Errorf("add labels %v: %w", add, err)
 		}
 	}
@@ -2136,12 +1771,7 @@ func prLabelLockKey(owner, repo string, prNumber int) string {
 // lookup behind PRInfo.HeadSHA is cached and can name a head the PR has left.
 // Empty when GitHub returns no head.
 func (c *Commenter) LivePRHead(ctx context.Context, owner, repo string, prNumber int) (string, error) {
-	pr, resp, err := c.client.PullRequests.Get(ctx, owner, repo, prNumber)
-	recordRateLimit(resp, err)
-	if err != nil {
-		return "", err
-	}
-	return pr.GetHead().GetSHA(), nil
+	return c.driver.PRHead(ctx, owner, repo, prNumber)
 }
 
 // prLabelCooldownKey holds the end of a PR's label cooldown after a GitHub
@@ -2170,29 +1800,11 @@ func prOutcomeCacheKey(owner, repo string, prNumber int) string {
 	return repoKey("pr-outcome", owner, repo, strconv.Itoa(prNumber))
 }
 
-// PRFile is the per-file PR data the processor needs for inventory-based
-// attribution. Path is repo-root-relative; BlobSHA is the file's git blob
-// SHA at the PR's head (suitable for content-addressed fetching via
-// GetBlobContent without first having to look up the PR's head commit).
-// Status is "added" / "modified" / "removed" / "renamed" — we don't act
-// on it today but the field is preserved for future attribution rules
-// (e.g. "removed files map to inventory entries scheduled for deletion").
-type PRFile struct {
-	Path    string
-	BlobSHA string
-	Status  string
-	// PreviousPath is the file's path at the PR base when Status is
-	// "renamed" (GitHub's previous_filename). Empty in file lists cached
-	// before it was recorded.
-	PreviousPath string `json:",omitempty"`
-}
-
-// ListPRFiles returns each file changed by a pull request, paginated.
-// Used by the processor to decide whether a PR's changes affect any
-// resource the Kustomization manages — see processor.filterPRs for the
-// inventory-membership rule. Large PRs paginate (the GitHub per-page max
-// is 100; the API hard-caps at 3000 files per PR).
-func (c *Commenter) ListPRFiles(ctx context.Context, owner, repo string, prNumber int, headSHA string) ([]PRFile, error) {
+// ListPRFiles returns each file changed by a pull request. Used by the
+// processor to decide whether a PR's changes affect any resource the
+// Kustomization manages — see processor.filterPRs for the
+// inventory-membership rule.
+func (c *Commenter) ListPRFiles(ctx context.Context, owner, repo string, pr PRInfo) ([]PRFile, error) {
 	// A PR's changed-file set is fixed for a given head commit — it only
 	// changes when the PR gets new commits (→ new head SHA). So cache it
 	// keyed by head, immutable (no TTL). This matters a lot: filterPRs calls
@@ -2202,36 +1814,18 @@ func (c *Commenter) ListPRFiles(ctx context.Context, owner, repo string, prNumbe
 	// chunk of the rate-limit budget on a busy repo. We only cache when the
 	// head SHA is known (empty → always fetch, never cache a stale list).
 	fetch := func() ([]PRFile, error) {
-		var out []PRFile
-		opt := &gh.ListOptions{PerPage: 100}
-		for {
-			files, resp, err := c.client.PullRequests.ListFiles(ctx, owner, repo, prNumber, opt)
-			recordRateLimit(resp, err)
-			if err != nil {
-				return nil, fmt.Errorf("list pr files: %w", err)
-			}
-			for _, f := range files {
-				if name := f.GetFilename(); name != "" {
-					out = append(out, PRFile{
-						Path:         name,
-						BlobSHA:      f.GetSHA(),
-						Status:       f.GetStatus(),
-						PreviousPath: f.GetPreviousFilename(),
-					})
-				}
-			}
-			if resp == nil || resp.NextPage == 0 {
-				return out, nil
-			}
-			opt.Page = resp.NextPage
+		files, err := c.driver.ListPRFiles(ctx, owner, repo, pr)
+		if err != nil {
+			return nil, fmt.Errorf("list pr files: %w", err)
 		}
+		return files, nil
 	}
-	if headSHA == "" {
+	if pr.HeadSHA == "" {
 		return fetch()
 	}
 	// Immutable per head → no TTL. An entry cached before PreviousPath was
 	// recorded is refetched.
-	cacheKey := repoKey("pr-files", owner, repo, strconv.Itoa(prNumber), headSHA)
+	cacheKey := repoKey("pr-files", owner, repo, strconv.Itoa(pr.Number), pr.HeadSHA)
 	return cachedJSON(ctx, c.cache, cacheKey, "pr_files", 0, func(files []PRFile) bool { return !missingPreviousPath(files) }, fetch)
 }
 
@@ -2246,11 +1840,12 @@ func missingPreviousPath(files []PRFile) bool {
 	return false
 }
 
-// BlobResourceIDs returns the inventory IDs of the Kubernetes resources
-// declared in a PR file blob, going through the fetchcache. It is the only
-// blob entry point the pipeline uses (PR ↔ inventory matching).
+// FileResourceIDs returns the inventory IDs of the Kubernetes resources
+// declared in the PR file content ref names (a PRFile.ContentRef), going
+// through the fetchcache. It is the only PR-file entry point the pipeline
+// uses (PR ↔ inventory matching).
 //
-// We cache the DERIVED IDs (`blobrefs2:<owner>/<repo>/<sha>`), never the raw
+// We cache the DERIVED IDs (`blobrefs2:<owner>/<repo>/<ref>`), never the raw
 // manifest bytes. Two wins over the old raw-blob cache:
 //   - space: a few short `<ns>_<name>_<group>_<Kind>` strings instead of a
 //     full file;
@@ -2258,11 +1853,12 @@ func missingPreviousPath(files []PRFile) bool {
 //     longer copy that content into Redis — only resource coordinates, which
 //     aren't sensitive.
 //
-// The blob SHA is content-addressed (immutable), so the derived IDs are
-// immutable too; the cache entry never needs a TTL. On a cache miss the raw
-// blob is fetched and parsed via the injected blobParser, then discarded.
-func (c *Commenter) BlobResourceIDs(ctx context.Context, owner, repo, sha string) ([]string, error) {
-	if sha == "" {
+// The ref is content-addressed (GitHub: the blob SHA; immutable), so the
+// derived IDs are immutable too; the cache entry never needs a TTL. On a
+// cache miss the raw content is fetched and parsed via the injected
+// blobParser, then discarded.
+func (c *Commenter) FileResourceIDs(ctx context.Context, owner, repo, ref string) ([]string, error) {
+	if ref == "" {
 		return nil, nil
 	}
 	if c.blobParser == nil {
@@ -2271,8 +1867,8 @@ func (c *Commenter) BlobResourceIDs(ctx context.Context, owner, repo, sha string
 	// "2": entries now carry the parser's unparseable sentinel; older ones
 	// don't, so they must not be read back. Derived from an immutable blob →
 	// no TTL.
-	return cachedJSON(ctx, c.cache, repoKey("blobrefs2", owner, repo, sha), "blobrefs", 0, nil, func() ([]string, error) {
-		content, err := c.getBlob(ctx, owner, repo, sha)
+	return cachedJSON(ctx, c.cache, repoKey("blobrefs2", owner, repo, ref), "blobrefs", 0, nil, func() ([]string, error) {
+		content, err := c.driver.FileContent(ctx, owner, repo, ref)
 		if err != nil {
 			return nil, err
 		}
@@ -2284,10 +1880,10 @@ func (c *Commenter) BlobResourceIDs(ctx context.Context, owner, repo, sha string
 // at ref (a PR's base commit) — the file's state BEFORE the PR. The caller
 // diffs this against the head-blob IDs to find resources a `modified` file
 // removed in place (commented out, or a YAML doc deleted while the file lives
-// on), which BlobResourceIDs over the head blob alone can't see.
+// on), which FileResourceIDs over the head content alone can't see.
 //
 // ref is an immutable commit SHA, so (ref, path) → IDs is immutable and cached
-// without a TTL, like BlobResourceIDs. A file absent at ref (added by the PR,
+// without a TTL, like FileResourceIDs. A file absent at ref (added by the PR,
 // or the path never existed) yields an empty set, not an error — there is
 // simply nothing to diff. Parsing reuses the injected blobParser, so the raw
 // manifest bytes are never cached.
@@ -2298,63 +1894,15 @@ func (c *Commenter) BaseFileResourceIDs(ctx context.Context, owner, repo, path, 
 	if c.blobParser == nil {
 		return nil, fmt.Errorf("blob resource parser not configured")
 	}
-	// "2": see BlobResourceIDs. ref is an immutable commit SHA → no TTL.
+	// "2": see FileResourceIDs. ref is an immutable commit SHA → no TTL.
 	cacheKey := repoKey("basefileids2", owner, repo, ref, path)
 	return cachedJSON(ctx, c.cache, cacheKey, "basefileids", 0, nil, func() ([]string, error) {
-		content, found, err := c.getContentsAtRef(ctx, owner, repo, path, ref)
+		content, found, err := c.driver.FileAtRef(ctx, owner, repo, path, ref)
 		if err != nil || !found {
 			return nil, err
 		}
 		return c.blobParser(content), nil
 	})
-}
-
-// getContentsAtRef fetches a single file's decoded bytes at a git ref. found is
-// false (with nil error) when the path doesn't resolve to a file at ref — a 404
-// (absent) or a directory — so callers treat "nothing there" distinctly from a
-// genuine fetch error.
-func (c *Commenter) getContentsAtRef(ctx context.Context, owner, repo, path, ref string) (content []byte, found bool, err error) {
-	fileContent, _, resp, err := c.client.Repositories.GetContents(ctx, owner, repo, path, &gh.RepositoryContentGetOptions{Ref: ref})
-	recordRateLimit(resp, err)
-	if err != nil {
-		if isNotFound(resp, err) {
-			return nil, false, nil // absent at base → nothing to diff
-		}
-		return nil, false, fmt.Errorf("get contents %s@%s: %w", path, ref, err)
-	}
-	if fileContent == nil {
-		return nil, false, nil // a directory, not a file
-	}
-	// GetContent decodes base64 per the content's Encoding field.
-	decoded, derr := fileContent.GetContent()
-	if derr != nil {
-		return nil, false, fmt.Errorf("decode contents %s@%s: %w", path, ref, derr)
-	}
-	return []byte(decoded), true, nil
-}
-
-// getBlob fetches the decoded bytes of a git blob by SHA. Not cached — the
-// raw content is only ever consumed transiently by BlobResourceIDs, which
-// caches the derived IDs instead. go-github returns the API's encoded
-// content as-is, so a "base64" blob is decoded here.
-func (c *Commenter) getBlob(ctx context.Context, owner, repo, sha string) ([]byte, error) {
-	blob, resp, err := c.client.Git.GetBlob(ctx, owner, repo, sha)
-	recordRateLimit(resp, err)
-	if err != nil {
-		return nil, fmt.Errorf("get blob %s: %w", sha, err)
-	}
-	if blob == nil {
-		return nil, nil
-	}
-	content := blob.GetContent()
-	if blob.GetEncoding() == "base64" {
-		decoded, derr := base64.StdEncoding.DecodeString(content)
-		if derr != nil {
-			return nil, fmt.Errorf("decode blob %s: %w", sha, derr)
-		}
-		return decoded, nil
-	}
-	return []byte(content), nil
 }
 
 // repoKey builds a fetch-cache key: `<prefix>:<owner>/<repo>[/<part>...]`.
@@ -2401,20 +1949,13 @@ func (c *Commenter) cachedString(ctx context.Context, key, metric string, ttl ti
 	return v, err
 }
 
-// isNotFound reports whether a GitHub call failed with 404.
-func isNotFound(resp *gh.Response, err error) bool {
-	return err != nil && resp != nil && resp.StatusCode == http.StatusNotFound
-}
-
-// deleteComment deletes a PR comment. A comment that is already gone (404:
-// deleted by a peer replica or a person) counts as deleted.
+// deleteComment deletes a PR comment. A comment that is already gone (deleted
+// by a peer replica or a person) counts as deleted.
 func (c *Commenter) deleteComment(ctx context.Context, owner, repo string, id int64) error {
-	resp, err := c.client.Issues.DeleteComment(ctx, owner, repo, id)
-	recordRateLimit(resp, err)
-	if isNotFound(resp, err) {
-		return nil
+	if err := c.driver.DeleteComment(ctx, owner, repo, id); err != nil && !errors.Is(err, ErrNotFound) {
+		return err
 	}
-	return err
+	return nil
 }
 
 // sweepComments deletes the comments ids and reports whether all are gone.
@@ -2430,17 +1971,11 @@ func (c *Commenter) sweepComments(ctx context.Context, owner, repo string, prNum
 	return swept
 }
 
-// removeLabel removes a label from a PR. A label that isn't on the PR (404)
-// counts as removed, so the outcome transitions stay idempotent across
-// replays.
+// removeLabel removes a label from a PR. A label that isn't on the PR counts
+// as removed, so the outcome transitions stay idempotent across replays.
 func (c *Commenter) removeLabel(ctx context.Context, owner, repo string, prNumber int, label string) error {
-	// go-github puts the label into the URL path verbatim, so `status/failed`
-	// would hit `.../labels/status/failed` and `a#b` `.../labels/a` — both
-	// 404, read as "not on the PR", leaving the stale label in place.
-	resp, err := c.client.Issues.RemoveLabelForIssue(ctx, owner, repo, prNumber, url.PathEscape(label))
-	recordRateLimit(resp, err)
-	if isNotFound(resp, err) {
-		return nil
+	if err := c.driver.RemoveLabel(ctx, owner, repo, prNumber, label); err != nil && !errors.Is(err, ErrNotFound) {
+		return err
 	}
-	return err
+	return nil
 }

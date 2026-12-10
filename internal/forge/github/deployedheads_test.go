@@ -25,10 +25,10 @@ import (
 	"time"
 
 	"github.com/staffbase/flux-ai-bridge/internal/fetchcache"
-	bridgegithub "github.com/staffbase/flux-ai-bridge/internal/github"
+	"github.com/staffbase/flux-ai-bridge/internal/forge"
 )
 
-func prNumbers(prs []bridgegithub.PRInfo) []int {
+func prNumbers(prs []forge.PRInfo) []int {
 	var out []int
 	for _, pr := range prs {
 		out = append(out, pr.Number)
@@ -161,7 +161,7 @@ func TestFindPRsForCommit_HeadCheckFailureIsRetriedAndAnswerCached(t *testing.T)
 		return mux
 	}
 	cache := fetchcache.NewLRU(64)
-	c := newCommenterWithOptions(t, newMux(), bridgegithub.Options{Cache: cache})
+	c := newCommenterWithOptions(t, newMux(), forge.Options{Cache: cache})
 	ctx := context.Background()
 
 	prs, err := c.FindPRsForCommit(ctx, "owner", "repo", sha)
@@ -183,7 +183,7 @@ func TestFindPRsForCommit_HeadCheckFailureIsRetriedAndAnswerCached(t *testing.T)
 
 	// A new resolution of the same revision (the PR lookup cache off) reuses
 	// the cached answer.
-	c2 := newCommenterWithOptions(t, newMux(), bridgegithub.Options{Cache: cache, PRsForCommitTTL: -time.Second})
+	c2 := newCommenterWithOptions(t, newMux(), forge.Options{Cache: cache, PRsForCommitTTL: -time.Second})
 	before := compares.Load()
 	prs, err = c2.FindPRsForCommit(ctx, "owner", "repo", sha)
 	if err != nil {
@@ -218,7 +218,7 @@ func TestFindPRsForCommit_HeadCheckRateLimitFailsLookup(t *testing.T) {
 	})
 	c := newCommenter(t, mux)
 
-	if _, err := c.FindPRsForCommit(context.Background(), "owner", "repo", sha); !bridgegithub.IsRateLimit(err) {
+	if _, err := c.FindPRsForCommit(context.Background(), "owner", "repo", sha); !forge.IsRateLimit(err) {
 		t.Fatalf("FindPRsForCommit with a rate-limited compare: err = %v, want a rate-limit error", err)
 	}
 }
@@ -291,7 +291,7 @@ func TestFindPRsForCommit_HeadCheckCancelledLeaderLetsWaiterRetry(t *testing.T) 
 		_ = json.NewEncoder(w).Encode(map[string]any{"status": "ahead"})
 	})
 	gets := &walkGets{Cache: fetchcache.NewLRU(64)}
-	c := newCommenterWithOptions(t, mux, bridgegithub.Options{Cache: gets})
+	c := newCommenterWithOptions(t, mux, forge.Options{Cache: gets})
 
 	leaderCtx, cancelLeader := context.WithCancel(context.Background())
 	defer cancelLeader()
@@ -303,7 +303,7 @@ func TestFindPRsForCommit_HeadCheckCancelledLeaderLetsWaiterRetry(t *testing.T) 
 	waitClosed(t, entered, "leader never reached the compare call")
 
 	type result struct {
-		prs []bridgegithub.PRInfo
+		prs []forge.PRInfo
 		err error
 	}
 	waiterDone := make(chan result, 1)

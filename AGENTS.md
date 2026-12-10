@@ -11,7 +11,7 @@ The docs are the source of truth. Read the relevant one before you change behavi
 
 - [docs/architecture.md](docs/architecture.md): the request flow (numbered steps), dedupe, readiness and comment
   delivery. Read it before you touch `internal/processor`, `internal/readiness`, `internal/dedupe` or
-  `internal/github`.
+  `internal/forge`.
 - [docs/configuration.md](docs/configuration.md): every env var and its Helm value. A new setting goes here, in
   `charts/flux-ai-bridge/values.yaml` and in `templates/deployment.yaml`.
 - [docs/development.md](docs/development.md): make targets, e2e harness, mocks, adding an LLM provider.

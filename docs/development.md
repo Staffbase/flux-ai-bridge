@@ -75,8 +75,12 @@ flux-ai-bridge/
 │   │   ├── interface.go          # Analyzer interface + NewAnalyzer factory
 │   │   ├── claude.go             # Anthropic Claude implementation
 │   │   └── openai.go             # OpenAI-compatible implementation (Ollama / vLLM / Azure / OpenAI)
-│   ├── github/
-│   │   └── commenter.go          # Find PR by commit SHA, post/update comment
+│   ├── forge/
+│   │   ├── forge.go              # Driver interface, PR/comment types, rate-limit and not-found errors
+│   │   ├── commenter.go          # Find PR by commit SHA, post/update comment, labels (forge-neutral)
+│   │   ├── httputil/             # Redirect guard + request counter every driver shares
+│   │   └── github/
+│   │       └── driver.go         # GitHub driver: App auth, REST calls, rate-limit metrics
 │   ├── metrics/
 │   │   └── metrics.go            # Prometheus counters/gauges
 │   ├── skills/

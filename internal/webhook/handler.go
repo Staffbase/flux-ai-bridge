@@ -31,7 +31,7 @@ import (
 	"time"
 
 	eventv1 "github.com/fluxcd/pkg/apis/event/v1beta1"
-	bridgegithub "github.com/staffbase/flux-ai-bridge/internal/github"
+	"github.com/staffbase/flux-ai-bridge/internal/forge"
 	"github.com/staffbase/flux-ai-bridge/internal/kustomizations"
 	"github.com/staffbase/flux-ai-bridge/internal/lifecycle"
 	"github.com/staffbase/flux-ai-bridge/internal/metrics"
@@ -344,7 +344,7 @@ func classifyOutcome(err error) string {
 	if err == nil {
 		return "success"
 	}
-	if bridgegithub.IsRateLimit(err) {
+	if forge.IsRateLimit(err) {
 		return "rate_limited"
 	}
 	msg := err.Error()

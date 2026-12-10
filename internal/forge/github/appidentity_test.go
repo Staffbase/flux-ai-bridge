@@ -85,7 +85,7 @@ func TestResolveAppIdentity_OtherAppsCommentIsNotTheBridges(t *testing.T) {
 	c := newCommenter(t, mux)
 	ctx := context.Background()
 
-	if err := c.ResolveAppIdentity(ctx); err != nil {
+	if err := c.ResolveIdentity(ctx); err != nil {
 		t.Fatalf("ResolveAppIdentity: %v", err)
 	}
 	if !strings.HasPrefix(auth, "Bearer ") {
@@ -112,7 +112,7 @@ func TestResolveAppIdentity_UnknownIdentityTouchesNoComments(t *testing.T) {
 	c := newCommenter(t, mux)
 	ctx := context.Background()
 
-	if err := c.ResolveAppIdentity(ctx); err == nil {
+	if err := c.ResolveIdentity(ctx); err == nil {
 		t.Fatal("ResolveAppIdentity: want an error for a failed GET /app")
 	}
 	if got := c.BotLogin(); got != "" {
@@ -144,7 +144,7 @@ func TestResolveAppIdentity_RetriedOnUse(t *testing.T) {
 	})
 	c := newCommenter(t, mux)
 	ctx := context.Background()
-	if err := c.ResolveAppIdentity(ctx); err == nil {
+	if err := c.ResolveIdentity(ctx); err == nil {
 		t.Fatal("ResolveAppIdentity: want an error for a failed GET /app")
 	}
 
@@ -168,7 +168,7 @@ func TestResolveAppIdentity_EmptySlugIsAnError(t *testing.T) {
 		_ = json.NewEncoder(w).Encode(map[string]any{"id": 12345})
 	})
 	c := newCommenter(t, mux)
-	if err := c.ResolveAppIdentity(context.Background()); err == nil {
+	if err := c.ResolveIdentity(context.Background()); err == nil {
 		t.Fatal("ResolveAppIdentity: want an error for an App without a slug")
 	}
 	if got := c.BotLogin(); got != "" {

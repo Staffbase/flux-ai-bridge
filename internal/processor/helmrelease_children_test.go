@@ -24,7 +24,7 @@ import (
 
 	eventv1 "github.com/fluxcd/pkg/apis/event/v1beta1"
 	"github.com/staffbase/flux-ai-bridge/internal/config"
-	bridgegithub "github.com/staffbase/flux-ai-bridge/internal/github"
+	"github.com/staffbase/flux-ai-bridge/internal/forge"
 	"github.com/staffbase/flux-ai-bridge/internal/readiness"
 	corev1 "k8s.io/api/core/v1"
 )
@@ -305,7 +305,7 @@ status:
 	}
 	commenterMock := &fakeCommenter{
 		prNumber: 42,
-		prFiles:  []bridgegithub.PRFile{{Path: "release.yaml", BlobSHA: "hr-blob", Status: "modified"}},
+		prFiles:  []forge.PRFile{{Path: "release.yaml", ContentRef: "hr-blob", Status: "modified"}},
 		blobs: map[string][]byte{
 			"hr-blob": []byte("apiVersion: helm.toolkit.fluxcd.io/v2\nkind: HelmRelease\nmetadata:\n  name: db\n  namespace: default\n"),
 		},
@@ -337,7 +337,7 @@ status:
 	if len(commenterMock.labelCalls) == 0 {
 		t.Fatal("expected a label call")
 	}
-	if got := commenterMock.labelCalls[len(commenterMock.labelCalls)-1].Outcome; got != bridgegithub.OutcomeWarning {
+	if got := commenterMock.labelCalls[len(commenterMock.labelCalls)-1].Outcome; got != forge.OutcomeWarning {
 		t.Errorf("label outcome = %v, want warning", got)
 	}
 }

@@ -22,7 +22,7 @@ import (
 	"testing"
 	"time"
 
-	bridgegithub "github.com/staffbase/flux-ai-bridge/internal/github"
+	"github.com/staffbase/flux-ai-bridge/internal/forge"
 )
 
 // parkFirstCreate wraps a replica's view of srv: once armed, the first
@@ -54,8 +54,8 @@ func TestPostOrUpdateComment_SerializesSwapsAcrossReplicas(t *testing.T) {
 	srv := &commentServer{live: map[int64]string{}, nextID: 1}
 	var armed, taken atomic.Bool
 	parked := make(chan struct{})
-	a := newCommenterWithOptions(t, parkFirstCreate(srv, &armed, &taken, parked, 300*time.Millisecond), bridgegithub.Options{Cache: replicaA})
-	b := newCommenterWithOptions(t, parkFirstCreate(srv, &armed, &taken, parked, 300*time.Millisecond), bridgegithub.Options{Cache: replicaB})
+	a := newCommenterWithOptions(t, parkFirstCreate(srv, &armed, &taken, parked, 300*time.Millisecond), forge.Options{Cache: replicaA})
+	b := newCommenterWithOptions(t, parkFirstCreate(srv, &armed, &taken, parked, 300*time.Millisecond), forge.Options{Cache: replicaB})
 
 	if err := a.PostOrUpdateComment(ctx, "owner", "repo", "apps", "api", 42, "state 0"); err != nil {
 		t.Fatalf("seed: %v", err)

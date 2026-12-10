@@ -23,7 +23,7 @@ import (
 
 	eventv1 "github.com/fluxcd/pkg/apis/event/v1beta1"
 	"github.com/staffbase/flux-ai-bridge/internal/config"
-	bridgegithub "github.com/staffbase/flux-ai-bridge/internal/github"
+	"github.com/staffbase/flux-ai-bridge/internal/forge"
 	"github.com/staffbase/flux-ai-bridge/internal/readiness"
 	bridgesource "github.com/staffbase/flux-ai-bridge/internal/source"
 	corev1 "k8s.io/api/core/v1"
@@ -77,8 +77,8 @@ func scopeTestEvent() eventv1.Event {
 func TestProcess_ScopeGate_ExcludesFileNotInBuild(t *testing.T) {
 	commenter := &fakeCommenter{
 		prNumber: 42,
-		prFiles: []bridgegithub.PRFile{
-			{Path: "apps/blackbox-exporter/release.yaml", BlobSHA: "blob-blackbox", Status: "modified"},
+		prFiles: []forge.PRFile{
+			{Path: "apps/blackbox-exporter/release.yaml", ContentRef: "blob-blackbox", Status: "modified"},
 		},
 		blobs: map[string][]byte{"blob-blackbox": []byte(blackboxHelmRelease)},
 	}
@@ -103,8 +103,8 @@ func TestProcess_ScopeGate_ExcludesFileNotInBuild(t *testing.T) {
 func TestProcess_ScopeGate_AdmitsFileInBuild(t *testing.T) {
 	commenter := &fakeCommenter{
 		prNumber: 42,
-		prFiles: []bridgegithub.PRFile{
-			{Path: "apps/blackbox-exporter/release.yaml", BlobSHA: "blob-blackbox", Status: "modified"},
+		prFiles: []forge.PRFile{
+			{Path: "apps/blackbox-exporter/release.yaml", ContentRef: "blob-blackbox", Status: "modified"},
 		},
 		blobs: map[string][]byte{"blob-blackbox": []byte(blackboxHelmRelease)},
 	}
@@ -145,8 +145,8 @@ status:
 func TestProcess_ScopeGate_AdmitsFileOnlyReachableThroughComponents(t *testing.T) {
 	commenter := &fakeCommenter{
 		prNumber: 42,
-		prFiles: []bridgegithub.PRFile{
-			{Path: "components/tls/tls.yaml", BlobSHA: "blob-tls", Status: "modified"},
+		prFiles: []forge.PRFile{
+			{Path: "components/tls/tls.yaml", ContentRef: "blob-tls", Status: "modified"},
 		},
 		// Declares a resource NOT in the inventory: only build membership can
 		// attribute it.
@@ -179,8 +179,8 @@ func TestProcess_ScopeGate_AdmitsFileOnlyReachableThroughComponents(t *testing.T
 func TestProcess_ScopeGate_AdmitsBuildMemberWithoutInventoryResource(t *testing.T) {
 	commenter := &fakeCommenter{
 		prNumber: 42,
-		prFiles: []bridgegithub.PRFile{
-			{Path: "apps/web/dev/kustomization.yaml", BlobSHA: "blob-kust", Status: "modified"},
+		prFiles: []forge.PRFile{
+			{Path: "apps/web/dev/kustomization.yaml", ContentRef: "blob-kust", Status: "modified"},
 		},
 		// Declares a resource NOT in the inventory → identity match alone fails.
 		blobs: map[string][]byte{"blob-kust": []byte(unrelatedHelmRelease)},
@@ -208,8 +208,8 @@ func TestProcess_ScopeGate_ForeignKustomizationCRNotAttributedToParent(t *testin
 	childCR := "apiVersion: kustomize.toolkit.fluxcd.io/v1\nkind: Kustomization\nmetadata:\n  name: child\n  namespace: flux-system\n"
 	commenter := &fakeCommenter{
 		prNumber: 42,
-		prFiles: []bridgegithub.PRFile{
-			{Path: "clusters/prod/child-kustomization.yaml", BlobSHA: "blob-child", Status: "modified"},
+		prFiles: []forge.PRFile{
+			{Path: "clusters/prod/child-kustomization.yaml", ContentRef: "blob-child", Status: "modified"},
 		},
 		blobs: map[string][]byte{"blob-child": []byte(childCR)},
 	}
@@ -232,8 +232,8 @@ func TestProcess_ScopeGate_ForeignKustomizationCRNotAttributedToParent(t *testin
 func TestProcess_ScopeGate_ErrorSkips(t *testing.T) {
 	commenter := &fakeCommenter{
 		prNumber: 42,
-		prFiles: []bridgegithub.PRFile{
-			{Path: "apps/blackbox-exporter/release.yaml", BlobSHA: "blob-blackbox", Status: "modified"},
+		prFiles: []forge.PRFile{
+			{Path: "apps/blackbox-exporter/release.yaml", ContentRef: "blob-blackbox", Status: "modified"},
 		},
 		blobs: map[string][]byte{"blob-blackbox": []byte(blackboxHelmRelease)},
 	}
@@ -277,8 +277,8 @@ func TestProcess_ScopeGate_InPlaceRemovalAttributedDespiteScopeFailure(t *testin
 	commenterMock := &fakeCommenter{
 		prNumber:  77,
 		prBaseSHA: "base-sha", // required for the in-place-removal diff
-		prFiles: []bridgegithub.PRFile{
-			{Path: policyPath, BlobSHA: "pol-head", Status: "modified"},
+		prFiles: []forge.PRFile{
+			{Path: policyPath, ContentRef: "pol-head", Status: "modified"},
 		},
 		blobs:     map[string][]byte{"pol-head": commentedOut}, // head declares nothing
 		baseFiles: map[string][]byte{policyPath: basePolicy},   // base declared the ClusterPolicy
@@ -303,7 +303,7 @@ func TestProcess_ScopeGate_InPlaceRemovalAttributedDespiteScopeFailure(t *testin
 	if !ok {
 		t.Fatalf("in-place removal was NOT attributed under scope failure; labelCalls=%v", commenterMock.labelCalls)
 	}
-	if got != bridgegithub.OutcomeSuccess {
+	if got != forge.OutcomeSuccess {
 		t.Errorf("in-place-removal-under-scope-failure label = %q, want success", got)
 	}
 }
@@ -320,8 +320,8 @@ func TestProcess_ScopeGate_RemovedFileAttributedDespiteScopeFailure(t *testing.T
 	}
 	commenterMock := &fakeCommenter{
 		prNumber: 42,
-		prFiles: []bridgegithub.PRFile{
-			{Path: "apps/batch-jobs/base/nightly-cleanup-cj.yaml", BlobSHA: "cj-blob", Status: "removed"},
+		prFiles: []forge.PRFile{
+			{Path: "apps/batch-jobs/base/nightly-cleanup-cj.yaml", ContentRef: "cj-blob", Status: "removed"},
 		},
 		blobs: map[string][]byte{"cj-blob": []byte(deletedCronJobBlob)},
 	}
@@ -343,7 +343,7 @@ func TestProcess_ScopeGate_RemovedFileAttributedDespiteScopeFailure(t *testing.T
 	if !ok {
 		t.Fatalf("pure-deletion PR was NOT attributed under scope failure; labelCalls=%v", commenterMock.labelCalls)
 	}
-	if got != bridgegithub.OutcomeSuccess {
+	if got != forge.OutcomeSuccess {
 		t.Errorf("pure-deletion-under-scope-failure label = %q, want success", got)
 	}
 }
@@ -363,8 +363,8 @@ func TestProcess_ScopeGate_SkippableBuildInputAttributes(t *testing.T) {
 		t.Run(name, func(t *testing.T) {
 			commenter := &fakeCommenter{
 				prNumber: 42,
-				prFiles: []bridgegithub.PRFile{
-					{Path: "apps/blackbox-exporter/scripts/init.sh", BlobSHA: "blob-script", Status: "modified"},
+				prFiles: []forge.PRFile{
+					{Path: "apps/blackbox-exporter/scripts/init.sh", ContentRef: "blob-script", Status: "modified"},
 				},
 				blobsErr: errBlobFetched, // any fetch would surface as a non-definitive no-match
 			}

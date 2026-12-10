@@ -31,7 +31,7 @@ import (
 	"github.com/prometheus/client_golang/prometheus/testutil"
 	"github.com/staffbase/flux-ai-bridge/internal/config"
 	"github.com/staffbase/flux-ai-bridge/internal/dedupe"
-	bridgegithub "github.com/staffbase/flux-ai-bridge/internal/github"
+	"github.com/staffbase/flux-ai-bridge/internal/forge"
 	"github.com/staffbase/flux-ai-bridge/internal/metrics"
 	"github.com/staffbase/flux-ai-bridge/internal/readiness"
 	corev1 "k8s.io/api/core/v1"
@@ -415,17 +415,17 @@ func TestRetryPolicyNote(t *testing.T) {
 		name    string
 		ttl     time.Duration
 		max     int
-		outcome bridgegithub.Outcome
+		outcome forge.Outcome
 		want    string
 	}{
-		{"failure, counted", 15 * time.Minute, 4, bridgegithub.OutcomeFailure,
+		{"failure, counted", 15 * time.Minute, 4, forge.OutcomeFailure,
 			"🔁 Re-evaluated automatically up to 4×, at most once every 15m, until it passes."},
-		{"warning, counted", 15 * time.Minute, 4, bridgegithub.OutcomeWarning,
+		{"warning, counted", 15 * time.Minute, 4, forge.OutcomeWarning,
 			"🔁 Re-evaluated automatically up to 4×, at most once every 15m, until it passes."},
-		{"failure, unlimited", 30 * time.Minute, 0, bridgegithub.OutcomeFailure,
+		{"failure, unlimited", 30 * time.Minute, 0, forge.OutcomeFailure,
 			"🔁 Re-evaluated automatically, at most once every 30m, until it passes."},
-		{"success → no note", 15 * time.Minute, 4, bridgegithub.OutcomeSuccess, ""},
-		{"reeval disabled → no note", 0, 4, bridgegithub.OutcomeFailure, ""},
+		{"success → no note", 15 * time.Minute, 4, forge.OutcomeSuccess, ""},
+		{"reeval disabled → no note", 0, 4, forge.OutcomeFailure, ""},
 	}
 	for _, c := range cases {
 		t.Run(c.name, func(t *testing.T) {
@@ -613,7 +613,7 @@ status:
 	}
 	commenterMock := &fakeCommenter{
 		prNumber: 42,
-		prFiles:  []bridgegithub.PRFile{{Path: "release.yaml", BlobSHA: "hr-blob", Status: "modified"}},
+		prFiles:  []forge.PRFile{{Path: "release.yaml", ContentRef: "hr-blob", Status: "modified"}},
 		blobs: map[string][]byte{
 			"hr-blob": []byte("apiVersion: helm.toolkit.fluxcd.io/v2\nkind: HelmRelease\nmetadata:\n  name: app\n  namespace: default\n"),
 		},
@@ -650,7 +650,7 @@ status:
 	if len(commenterMock.labelCalls) == 0 {
 		t.Fatal("expected a label call")
 	}
-	if got := commenterMock.labelCalls[len(commenterMock.labelCalls)-1].Outcome; got == bridgegithub.OutcomeSuccess {
+	if got := commenterMock.labelCalls[len(commenterMock.labelCalls)-1].Outcome; got == forge.OutcomeSuccess {
 		t.Errorf("outcome = %v, must not be Success while a HelmRelease's inventory is still incomplete", got)
 	}
 }
@@ -691,7 +691,7 @@ status:
 	}}
 	commenterMock := &fakeCommenter{
 		prNumber: 42,
-		prFiles:  []bridgegithub.PRFile{{Path: "release.yaml", BlobSHA: "hr-blob", Status: "modified"}},
+		prFiles:  []forge.PRFile{{Path: "release.yaml", ContentRef: "hr-blob", Status: "modified"}},
 		blobs: map[string][]byte{
 			"hr-blob": []byte("apiVersion: helm.toolkit.fluxcd.io/v2\nkind: HelmRelease\nmetadata:\n  name: app\n  namespace: default\n"),
 		},
@@ -743,7 +743,7 @@ status:
 	analyzerMock := &fakeAnalyzer{result: "## Status\nAll good."}
 	commenterMock := &fakeCommenter{
 		prNumber: 42,
-		prFiles:  []bridgegithub.PRFile{{Path: "release.yaml", BlobSHA: "hr-blob", Status: "modified"}},
+		prFiles:  []forge.PRFile{{Path: "release.yaml", ContentRef: "hr-blob", Status: "modified"}},
 		blobs: map[string][]byte{
 			"hr-blob": []byte("apiVersion: helm.toolkit.fluxcd.io/v2\nkind: HelmRelease\nmetadata:\n  name: app\n  namespace: default\n"),
 		},
@@ -794,7 +794,7 @@ status:
 	mcpMock := &fakeMCPClient{data: []byte(inventory)}
 	commenterMock := &fakeCommenter{
 		prNumber: 42,
-		prFiles:  []bridgegithub.PRFile{{Path: "grafana/dash.yaml", BlobSHA: "grafana-blob", Status: "modified"}},
+		prFiles:  []forge.PRFile{{Path: "grafana/dash.yaml", ContentRef: "grafana-blob", Status: "modified"}},
 		blobs: map[string][]byte{
 			// The PR's changed file declares only the grafana ConfigMap — that's
 			// enough for attribution; the report still covers all three.
@@ -859,7 +859,7 @@ func TestProcess_PRLabel_AppliedOnFailureOutcome(t *testing.T) {
 		t.Fatalf("expected exactly one SetPRLabels call, got %d (%+v)", len(commenterMock.labelCalls), commenterMock.labelCalls)
 	}
 	got := commenterMock.labelCalls[0]
-	if got.Number != 42 || got.Outcome != bridgegithub.OutcomeFailure {
+	if got.Number != 42 || got.Outcome != forge.OutcomeFailure {
 		t.Errorf("got %+v, want {Number: 42, Outcome: failure}", got)
 	}
 }
@@ -952,7 +952,7 @@ func TestProcess_PRLabel_FailureRetriedOnNextEvent(t *testing.T) {
 	if err := proc.Process(context.Background(), event, "abc1234"); err != nil {
 		t.Fatalf("second Process: %v", err)
 	}
-	if n := len(commenterMock.labelCalls); n != 2 || commenterMock.labelCalls[1].Outcome != bridgegithub.OutcomeSuccess {
+	if n := len(commenterMock.labelCalls); n != 2 || commenterMock.labelCalls[1].Outcome != forge.OutcomeSuccess {
 		t.Fatalf("the failed label must be retried on the next event; got %+v", commenterMock.labelCalls)
 	}
 	if len(commenterMock.posts) != 1 {
@@ -1008,11 +1008,11 @@ func TestProcess_PRLabel_SkippedHeadReassertsItsLabel(t *testing.T) {
 			if err := proc.Process(ctx, event, "abc1234"); err != nil {
 				t.Fatalf("Process h1: %v", err)
 			}
-			if err := proc.reconcileLabels(ctx, "owner", "repo", "default/web", bridgegithub.PRInfo{Number: 42, HeadSHA: "h1"}, bridgegithub.OutcomeSuccess); err != nil {
+			if err := proc.reconcileLabels(ctx, "owner", "repo", "default/web", forge.PRInfo{Number: 42, HeadSHA: "h1"}, forge.OutcomeSuccess); err != nil {
 				t.Fatalf("reconcileLabels web@h1: %v", err)
 			}
 			// The PR carries h2's flux-warning, written outside h1's visit.
-			commenterMock.labelCalls = append(commenterMock.labelCalls, labelCall{Number: 42, HeadSHA: "h2", Outcome: bridgegithub.OutcomeWarning})
+			commenterMock.labelCalls = append(commenterMock.labelCalls, labelCall{Number: 42, HeadSHA: "h2", Outcome: forge.OutcomeWarning})
 
 			// The next event for h1 skips the analysed head.
 			time.Sleep(tc.wait)
@@ -1023,7 +1023,7 @@ func TestProcess_PRLabel_SkippedHeadReassertsItsLabel(t *testing.T) {
 				t.Errorf("the skipped head must not be re-analysed; got %d posts", len(commenterMock.posts))
 			}
 			last := commenterMock.labelCalls[len(commenterMock.labelCalls)-1]
-			if last.HeadSHA != "h1" || last.Outcome != bridgegithub.OutcomeSuccess {
+			if last.HeadSHA != "h1" || last.Outcome != forge.OutcomeSuccess {
 				t.Fatalf("label after the force-push back = %+v, want flux-success on h1 from its recorded outcomes", last)
 			}
 		})
@@ -1063,7 +1063,7 @@ func TestProcess_PRLabel_ExhaustedReEvalReassertsItsLabel(t *testing.T) {
 	posts := len(commenterMock.posts)
 	// The PR carries h2's flux-success, written outside h1's visit (see
 	// TestProcess_PRLabel_SkippedHeadReassertsItsLabel).
-	commenterMock.labelCalls = append(commenterMock.labelCalls, labelCall{Number: 42, HeadSHA: "h2", Outcome: bridgegithub.OutcomeSuccess})
+	commenterMock.labelCalls = append(commenterMock.labelCalls, labelCall{Number: 42, HeadSHA: "h2", Outcome: forge.OutcomeSuccess})
 
 	// The next h1 event: admitted past the floor, skipped as exhausted.
 	if err := proc.Process(ctx, event, "abc1234"); err != nil {
@@ -1073,7 +1073,7 @@ func TestProcess_PRLabel_ExhaustedReEvalReassertsItsLabel(t *testing.T) {
 		t.Fatalf("an exhausted head must not be re-analysed; posts %d → %d", posts, len(commenterMock.posts))
 	}
 	last := commenterMock.labelCalls[len(commenterMock.labelCalls)-1]
-	if last.HeadSHA != "h1" || last.Outcome != bridgegithub.OutcomeFailure {
+	if last.HeadSHA != "h1" || last.Outcome != forge.OutcomeFailure {
 		t.Fatalf("label after the push back = %+v, want flux-failed on h1 from its recorded outcome", last)
 	}
 }
@@ -1089,8 +1089,8 @@ func TestProcess_LostVisitReanalysesTheReturn(t *testing.T) {
 		data:      []byte(kustomizationOneInventoryEntry),
 		resources: map[string][]byte{"v1|ConfigMap|any|default": []byte(healthyConfigMapYAML)},
 	}
-	matching := []bridgegithub.PRFile{{Path: "any.yaml", BlobSHA: "default-blob", Status: "modified"}}
-	commenterMock := &fakeCommenter{filesByPR: map[int][]bridgegithub.PRFile{42: matching}}
+	matching := []forge.PRFile{{Path: "any.yaml", ContentRef: "default-blob", Status: "modified"}}
+	commenterMock := &fakeCommenter{filesByPR: map[int][]forge.PRFile{42: matching}}
 	cfg := &config.Config{
 		GitHubRepo: "owner/repo", LLMProvider: "none", PRLabelEnabled: true, CommentOnSuccess: true,
 		ReadinessPollInterval: time.Millisecond, ReadinessPollTimeout: 10 * time.Millisecond,
@@ -1104,20 +1104,20 @@ func TestProcess_LostVisitReanalysesTheReturn(t *testing.T) {
 		Severity:       eventv1.EventSeverityInfo,
 		Reason:         "ReconciliationSucceeded",
 	}
-	process := func(prs ...bridgegithub.PRInfo) {
+	process := func(prs ...forge.PRInfo) {
 		t.Helper()
 		commenterMock.prs = prs
 		if err := proc.Process(ctx, event, "srcrev"); err != nil {
 			t.Fatalf("Process %+v: %v", prs, err)
 		}
 	}
-	process(bridgegithub.PRInfo{Number: 42, State: "open", HeadSHA: "h1"})
-	process(bridgegithub.PRInfo{Number: 42, State: "open", HeadSHA: "h2"})
+	process(forge.PRInfo{Number: 42, State: "open", HeadSHA: "h1"})
+	process(forge.PRInfo{Number: 42, State: "open", HeadSHA: "h2"})
 	// Candidates that touch nothing here: attribution filters them out after
 	// their visits are recorded, which evicts PR 42's visit; its marks stay.
-	candidates := make([]bridgegithub.PRInfo, 0, capacity)
+	candidates := make([]forge.PRInfo, 0, capacity)
 	for pr := 100; pr < 100+capacity; pr++ {
-		candidates = append(candidates, bridgegithub.PRInfo{Number: pr, State: "open", HeadSHA: "x"})
+		candidates = append(candidates, forge.PRInfo{Number: pr, State: "open", HeadSHA: "x"})
 	}
 	process(candidates...)
 	if _, _, known, _ := cache.PRHeadEpoch("owner", "repo", 42); known {
@@ -1128,7 +1128,7 @@ func TestProcess_LostVisitReanalysesTheReturn(t *testing.T) {
 		t.Fatalf("setup: posts = %d, want 2 (h1 and h2 analysed, the candidates filtered out)", posts)
 	}
 
-	commenterMock.prs = []bridgegithub.PRInfo{{Number: 42, State: "open", HeadSHA: "h1"}}
+	commenterMock.prs = []forge.PRInfo{{Number: 42, State: "open", HeadSHA: "h1"}}
 	if err := proc.Process(ctx, event, "srcrev"); err != nil {
 		t.Fatalf("Process after the return to h1: %v", err)
 	}
@@ -1188,7 +1188,7 @@ func TestProcess_ForcePushBackReanalysesTheHead(t *testing.T) {
 
 			// h1: apps and web green.
 			process("h1")
-			if err := proc.reconcileLabels(ctx, "owner", "repo", "default/web", bridgegithub.PRInfo{Number: 42, HeadSHA: "h1"}, bridgegithub.OutcomeSuccess); err != nil {
+			if err := proc.reconcileLabels(ctx, "owner", "repo", "default/web", forge.PRInfo{Number: 42, HeadSHA: "h1"}, forge.OutcomeSuccess); err != nil {
 				t.Fatalf("reconcileLabels web@h1: %v", err)
 			}
 			process("h2")
@@ -1200,17 +1200,17 @@ func TestProcess_ForcePushBackReanalysesTheHead(t *testing.T) {
 				t.Fatalf("a force-push back must re-analyse the head; posts %d → %d", posts, len(commenterMock.posts))
 			}
 			last := func() labelCall { return commenterMock.labelCalls[len(commenterMock.labelCalls)-1] }
-			if l := last(); l.HeadSHA != "h1" || l.Outcome != bridgegithub.OutcomeWarning {
+			if l := last(); l.HeadSHA != "h1" || l.Outcome != forge.OutcomeWarning {
 				t.Fatalf("label after the re-analysis = %+v, want flux-warning on h1 until web reports again", l)
 			}
 			_, epoch, _, _ := cache.PRHeadEpoch("owner", "repo", 42)
 			if epoch == "" {
 				t.Fatal("the return to h1 must start a new visit epoch")
 			}
-			if err := proc.reconcileLabels(ctx, "owner", "repo", "default/web", bridgegithub.PRInfo{Number: 42, HeadSHA: "h1", Epoch: epoch}, bridgegithub.OutcomeSuccess); err != nil {
+			if err := proc.reconcileLabels(ctx, "owner", "repo", "default/web", forge.PRInfo{Number: 42, HeadSHA: "h1", Epoch: epoch}, forge.OutcomeSuccess); err != nil {
 				t.Fatalf("reconcileLabels web@h1 again: %v", err)
 			}
-			if l := last(); l.HeadSHA != "h1" || l.Outcome != bridgegithub.OutcomeSuccess {
+			if l := last(); l.HeadSHA != "h1" || l.Outcome != forge.OutcomeSuccess {
 				t.Fatalf("label once every scope reported = %+v, want flux-success on h1", l)
 			}
 
@@ -1232,7 +1232,7 @@ func TestResolveHeadEpochs_ConcurrentReturnAgreesOnTheVisit(t *testing.T) {
 	cfg := &config.Config{GitHubRepo: "owner/repo", LLMProvider: "none", PRLabelEnabled: true}
 	proc := New(cfg, &fakeMCPClient{}, nil, nil, commenterMock, nil, cache, slog.Default())
 	ctx := context.Background()
-	looked := []bridgegithub.PRInfo{{Number: 42, State: "open", HeadSHA: "h1"}}
+	looked := []forge.PRInfo{{Number: 42, State: "open", HeadSHA: "h1"}}
 
 	_ = cache.SetPRHeadEpoch("owner", "repo", 42, "h2", "", 0)
 	first, err := proc.resolveHeadEpochs(ctx, "owner", "repo", looked)
@@ -1242,7 +1242,7 @@ func TestResolveHeadEpochs_ConcurrentReturnAgreesOnTheVisit(t *testing.T) {
 	if len(first) != 1 || first[0].Epoch == "" {
 		t.Fatalf("the return to h1 = %+v, want one PR with a new epoch", first)
 	}
-	if err := proc.reconcileLabels(ctx, "owner", "repo", "default/apps", first[0], bridgegithub.OutcomeSuccess); err != nil {
+	if err := proc.reconcileLabels(ctx, "owner", "repo", "default/apps", first[0], forge.OutcomeSuccess); err != nil {
 		t.Fatalf("reconcileLabels: %v", err)
 	}
 
@@ -1254,7 +1254,7 @@ func TestResolveHeadEpochs_ConcurrentReturnAgreesOnTheVisit(t *testing.T) {
 	if len(second) != 1 || second[0].Epoch != first[0].Epoch {
 		t.Fatalf("second worker's visit = %+v, want the first worker's epoch %q", second, first[0].Epoch)
 	}
-	if got := cache.ScopeOutcomes("owner", "repo", 42, second[0].AdmissionKey()); got["default/apps"] != string(bridgegithub.OutcomeSuccess) {
+	if got := cache.ScopeOutcomes("owner", "repo", 42, second[0].AdmissionKey()); got["default/apps"] != string(forge.OutcomeSuccess) {
 		t.Errorf("visit outcomes after the second worker = %v, want the delivered apps outcome kept", got)
 	}
 }
@@ -1272,7 +1272,7 @@ func TestResolveHeadEpochs_NewerVisitRecordedMeanwhileIsKept(t *testing.T) {
 		_ = cache.SetPRHeadEpoch("owner", "repo", 42, "h1", "newer", 0)
 	}
 
-	got, err := proc.resolveHeadEpochs(context.Background(), "owner", "repo", []bridgegithub.PRInfo{{Number: 42, State: "open", HeadSHA: "h1"}})
+	got, err := proc.resolveHeadEpochs(context.Background(), "owner", "repo", []forge.PRInfo{{Number: 42, State: "open", HeadSHA: "h1"}})
 	if err != nil || len(got) != 1 || got[0].Epoch != "newer" {
 		t.Fatalf("resolved visit = %+v, want the visit recorded meanwhile (epoch newer)", got)
 	}
@@ -1302,7 +1302,7 @@ func TestResolveHeadEpochs_UnreadableVisitFailsTheEvent(t *testing.T) {
 				commenterMock.onLiveHead = outage
 			}
 
-			got, err := proc.resolveHeadEpochs(context.Background(), "owner", "repo", []bridgegithub.PRInfo{{Number: 42, State: "open", HeadSHA: "h2"}})
+			got, err := proc.resolveHeadEpochs(context.Background(), "owner", "repo", []forge.PRInfo{{Number: 42, State: "open", HeadSHA: "h2"}})
 			if err == nil || !strings.HasPrefix(err.Error(), "dedupe unavailable:") || len(got) != 0 {
 				t.Fatalf("resolveHeadEpochs = %+v, %v; want no PR and a dedupe unavailable error", got, err)
 			}
@@ -1331,7 +1331,7 @@ func TestResolveHeadEpochs_HeadChangedDuringConfirmationIsReconfirmed(t *testing
 		commenterMock.liveHeadSHA = "h3"
 	}
 
-	got, err := proc.resolveHeadEpochs(context.Background(), "owner", "repo", []bridgegithub.PRInfo{{Number: 42, State: "open", HeadSHA: "h2"}})
+	got, err := proc.resolveHeadEpochs(context.Background(), "owner", "repo", []forge.PRInfo{{Number: 42, State: "open", HeadSHA: "h2"}})
 	if err != nil || len(got) != 0 {
 		t.Fatalf("resolveHeadEpochs = %+v, %v; want the stale h2 skipped", got, err)
 	}
@@ -1364,8 +1364,8 @@ func TestDeliver_ObsoleteVisitLeavesTheComment(t *testing.T) {
 				proc := New(cfg, &fakeMCPClient{}, nil, nil, commenterMock, nil, cache, slog.Default())
 				_ = cache.SetPRHeadEpoch("owner", "repo", 42, visit.head, visit.epoch, 0)
 
-				d := prDelivery{owner: "owner", repo: "repo", ns: "default", name: "apps", body: "stale", outcome: bridgegithub.OutcomeSuccess, suppress: suppress}
-				oldVisit := []bridgegithub.PRInfo{{Number: 42, State: "open", HeadSHA: "h1"}}
+				d := prDelivery{owner: "owner", repo: "repo", ns: "default", name: "apps", body: "stale", outcome: forge.OutcomeSuccess, suppress: suppress}
+				oldVisit := []forge.PRInfo{{Number: 42, State: "open", HeadSHA: "h1"}}
 				keepMark := map[int]bool{}
 				if _, err := proc.deliver(context.Background(), d, oldVisit, keepMark); err != nil {
 					t.Fatalf("deliver: %v", err)
@@ -1396,7 +1396,7 @@ func TestDescopeLabel_ObsoleteVisitLeavesTheRoster(t *testing.T) {
 			cache.AddPRScope("owner", "repo", 42, "default/web", 0)
 			_ = cache.SetPRHeadEpoch("owner", "repo", 42, visit.head, visit.epoch, 0)
 
-			proc.descopeLabel(context.Background(), "owner", "repo", bridgegithub.PRInfo{Number: 42, State: "open", HeadSHA: "h1"}, "default/web")
+			proc.descopeLabel(context.Background(), "owner", "repo", forge.PRInfo{Number: 42, State: "open", HeadSHA: "h1"}, "default/web")
 			if len(commenterMock.labelCalls) != 0 {
 				t.Fatalf("an obsolete visit wrote labels: %+v", commenterMock.labelCalls)
 			}
@@ -1427,17 +1427,17 @@ func TestDeliver_LostVisitFailsClosed(t *testing.T) {
 		t.Fatal("setup: the PR's visit is still recorded")
 	}
 
-	d := prDelivery{owner: "owner", repo: "repo", ns: "default", name: "apps", body: "stale", outcome: bridgegithub.OutcomeSuccess}
+	d := prDelivery{owner: "owner", repo: "repo", ns: "default", name: "apps", body: "stale", outcome: forge.OutcomeSuccess}
 	keepMark := map[int]bool{}
-	if _, err := proc.deliver(context.Background(), d, []bridgegithub.PRInfo{{Number: 42, State: "open", HeadSHA: "h1"}}, keepMark); err != nil {
+	if _, err := proc.deliver(context.Background(), d, []forge.PRInfo{{Number: 42, State: "open", HeadSHA: "h1"}}, keepMark); err != nil {
 		t.Fatalf("deliver: %v", err)
 	}
 	if len(commenterMock.posts) != 0 || len(commenterMock.labelCalls) != 0 {
 		t.Errorf("an analysis of a lost visit delivered: posts %d, labels %d", len(commenterMock.posts), len(commenterMock.labelCalls))
 	}
 
-	current := bridgegithub.PRInfo{Number: 42, State: "open", HeadSHA: "h1", Epoch: cache.FirstVisitEpoch()}
-	if _, err := proc.deliver(context.Background(), d, []bridgegithub.PRInfo{current}, keepMark); err != nil {
+	current := forge.PRInfo{Number: 42, State: "open", HeadSHA: "h1", Epoch: cache.FirstVisitEpoch()}
+	if _, err := proc.deliver(context.Background(), d, []forge.PRInfo{current}, keepMark); err != nil {
 		t.Fatalf("deliver current: %v", err)
 	}
 	if len(commenterMock.posts) != 1 {
@@ -1467,7 +1467,7 @@ func TestFilterPRs_ObsoleteVisitKeepsTheComment(t *testing.T) {
 			cache, mr := newRedisDedupe(t)
 			commenterMock := &fakeCommenter{
 				prNumber: 42, prState: "open", prHeadSHA: "h1",
-				prFiles: []bridgegithub.PRFile{{Path: "other.yaml", BlobSHA: "b1", Status: "modified"}},
+				prFiles: []forge.PRFile{{Path: "other.yaml", ContentRef: "b1", Status: "modified"}},
 				blobs:   map[string][]byte{"b1": []byte("apiVersion: v1\nkind: ConfigMap\nmetadata:\n  name: other\n  namespace: default\n")},
 			}
 			cfg := &config.Config{GitHubRepo: "owner/repo", LLMProvider: "none", PRLabelEnabled: true}
@@ -1475,7 +1475,7 @@ func TestFilterPRs_ObsoleteVisitKeepsTheComment(t *testing.T) {
 			c.setup(cache, mr)
 
 			inventory := map[string]struct{}{"default_any__ConfigMap": {}}
-			prs := []bridgegithub.PRInfo{{Number: 42, State: "open", HeadSHA: "h1"}}
+			prs := []forge.PRInfo{{Number: 42, State: "open", HeadSHA: "h1"}}
 			out, _, _, _, err := proc.filterPRs(context.Background(), "owner", "repo", "default", "apps", "srcrev", inventory, nil, false, true, "", prs)
 			if err != nil {
 				t.Fatalf("filterPRs: %v", err)
@@ -1514,18 +1514,18 @@ func TestResolveHeadEpochs_ReturnRelistsTheHeadsScopes(t *testing.T) {
 			cfg := &config.Config{GitHubRepo: "owner/repo", LLMProvider: "none", PRLabelEnabled: true, CommentOnSuccess: true}
 			proc := New(cfg, &fakeMCPClient{}, nil, nil, commenterMock, nil, cache, slog.Default())
 			ctx := context.Background()
-			visit := func(head string) bridgegithub.PRInfo {
+			visit := func(head string) forge.PRInfo {
 				t.Helper()
 				commenterMock.prHeadSHA = head
-				got, err := proc.resolveHeadEpochs(ctx, "owner", "repo", []bridgegithub.PRInfo{{Number: 42, State: "open", HeadSHA: head}})
+				got, err := proc.resolveHeadEpochs(ctx, "owner", "repo", []forge.PRInfo{{Number: 42, State: "open", HeadSHA: head}})
 				if err != nil || len(got) != 1 {
 					t.Fatalf("resolveHeadEpochs %s = %+v, %v", head, got, err)
 				}
 				return got[0]
 			}
-			reconcile := func(scope string, pr bridgegithub.PRInfo) {
+			reconcile := func(scope string, pr forge.PRInfo) {
 				t.Helper()
-				if err := proc.reconcileLabels(ctx, "owner", "repo", scope, pr, bridgegithub.OutcomeSuccess); err != nil {
+				if err := proc.reconcileLabels(ctx, "owner", "repo", scope, pr, forge.OutcomeSuccess); err != nil {
 					t.Fatalf("reconcileLabels %s@%s: %v", scope, pr.AdmissionKey(), err)
 				}
 			}
@@ -1550,8 +1550,8 @@ func TestResolveHeadEpochs_ReturnRelistsTheHeadsScopes(t *testing.T) {
 			reconcile("default/api", h1)
 			if tc.retired {
 				d := prDelivery{owner: "owner", repo: "repo", ns: "default", name: "web", body: "being removed",
-					outcome: bridgegithub.OutcomeSuccess, record: outcomeRecordSelfRemoval, retireScope: true}
-				if _, err := proc.deliver(ctx, d, []bridgegithub.PRInfo{h1}, map[int]bool{}); err != nil {
+					outcome: forge.OutcomeSuccess, record: outcomeRecordSelfRemoval, retireScope: true}
+				if _, err := proc.deliver(ctx, d, []forge.PRInfo{h1}, map[int]bool{}); err != nil {
 					t.Fatalf("deliver web's removal: %v", err)
 				}
 			} else {
@@ -1574,9 +1574,9 @@ func TestResolveHeadEpochs_ReturnRelistsTheHeadsScopes(t *testing.T) {
 				t.Errorf("the return's visit starts with outcomes %v, want none", got)
 			}
 			reconcile("default/api", back)
-			want := bridgegithub.OutcomeWarning
+			want := forge.OutcomeWarning
 			if tc.retired {
-				want = bridgegithub.OutcomeSuccess
+				want = forge.OutcomeSuccess
 			}
 			if label, _ := lastLabel(commenterMock.labelCalls, 42); label != want {
 				t.Errorf("label after api reported on the return = %q, want %q", label, want)
@@ -1607,7 +1607,7 @@ func TestResolveHeadEpochs_ReplacedVisitRelistsNothing(t *testing.T) {
 		}
 	}
 
-	got, err := proc.resolveHeadEpochs(context.Background(), "owner", "repo", []bridgegithub.PRInfo{{Number: 42, State: "open", HeadSHA: "h1"}})
+	got, err := proc.resolveHeadEpochs(context.Background(), "owner", "repo", []forge.PRInfo{{Number: 42, State: "open", HeadSHA: "h1"}})
 	if err != nil || len(got) != 0 {
 		t.Fatalf("resolveHeadEpochs = %+v, %v; want h1 skipped as stale", got, err)
 	}
@@ -1631,7 +1631,7 @@ func TestResolveHeadEpochs_UnreadableHeadScopesKeepTheVisitUnrecorded(t *testing
 
 	commenterMock.prHeadSHA = "h1"
 	commenterMock.onLiveHead = func() { mr.SetError("LOADING") } // after the visit read
-	if _, err := proc.resolveHeadEpochs(ctx, "owner", "repo", []bridgegithub.PRInfo{{Number: 42, State: "open", HeadSHA: "h1"}}); err == nil {
+	if _, err := proc.resolveHeadEpochs(ctx, "owner", "repo", []forge.PRInfo{{Number: 42, State: "open", HeadSHA: "h1"}}); err == nil {
 		t.Fatal("resolveHeadEpochs with an unreadable head set = nil error, want the outage")
 	}
 	mr.SetError("")
@@ -1640,7 +1640,7 @@ func TestResolveHeadEpochs_UnreadableHeadScopesKeepTheVisitUnrecorded(t *testing
 	}
 
 	commenterMock.onLiveHead = nil
-	got, err := proc.resolveHeadEpochs(ctx, "owner", "repo", []bridgegithub.PRInfo{{Number: 42, State: "open", HeadSHA: "h1"}})
+	got, err := proc.resolveHeadEpochs(ctx, "owner", "repo", []forge.PRInfo{{Number: 42, State: "open", HeadSHA: "h1"}})
 	if err != nil || len(got) != 1 {
 		t.Fatalf("retry = %+v, %v", got, err)
 	}
@@ -1658,9 +1658,9 @@ func TestDescopeLabel_VisitChangedDuringTheWriteListsTheScopeAgain(t *testing.T)
 			commenterMock := &fakeCommenter{prNumber: 42, prState: "open", prHeadSHA: "h1"}
 			cfg := &config.Config{GitHubRepo: "owner/repo", LLMProvider: "none", PRLabelEnabled: true}
 			proc := New(cfg, &fakeMCPClient{}, nil, nil, commenterMock, nil, cache, slog.Default())
-			pr := bridgegithub.PRInfo{Number: 42, State: "open", HeadSHA: "h1"}
+			pr := forge.PRInfo{Number: 42, State: "open", HeadSHA: "h1"}
 			_ = cache.SetPRHeadEpoch("owner", "repo", 42, "h1", "", 0)
-			if err := proc.reconcileLabels(context.Background(), "owner", "repo", "default/web", pr, bridgegithub.OutcomeFailure); err != nil {
+			if err := proc.reconcileLabels(context.Background(), "owner", "repo", "default/web", pr, forge.OutcomeFailure); err != nil {
 				t.Fatalf("reconcileLabels: %v", err)
 			}
 			commenterMock.onSetPRLabels = func() { _ = cache.SetPRHeadEpoch("owner", "repo", 42, visit.head, visit.epoch, 0) }
@@ -1685,8 +1685,8 @@ func TestReconcileLabels_ObsoleteVisitWritesNothing(t *testing.T) {
 	ctx := context.Background()
 
 	_ = cache.SetPRHeadEpoch("owner", "repo", 42, "h1", "e2", 0) // the return's visit
-	oldVisit := bridgegithub.PRInfo{Number: 42, State: "open", HeadSHA: "h1"}
-	if err := proc.reconcileLabels(ctx, "owner", "repo", "default/apps", oldVisit, bridgegithub.OutcomeSuccess); !errors.Is(err, errVisitObsolete) {
+	oldVisit := forge.PRInfo{Number: 42, State: "open", HeadSHA: "h1"}
+	if err := proc.reconcileLabels(ctx, "owner", "repo", "default/apps", oldVisit, forge.OutcomeSuccess); !errors.Is(err, errVisitObsolete) {
 		t.Fatalf("reconcileLabels = %v, want errVisitObsolete", err)
 	}
 	if len(commenterMock.labelCalls) != 0 {
@@ -1695,15 +1695,15 @@ func TestReconcileLabels_ObsoleteVisitWritesNothing(t *testing.T) {
 	if roster := cache.PRScopes("owner", "repo", 42); len(roster) != 0 {
 		t.Errorf("an obsolete visit added %v to the roster", roster)
 	}
-	newVisit := bridgegithub.PRInfo{Number: 42, State: "open", HeadSHA: "h1", Epoch: "e2"}
+	newVisit := forge.PRInfo{Number: 42, State: "open", HeadSHA: "h1", Epoch: "e2"}
 	if got := cache.ScopeOutcomes("owner", "repo", 42, newVisit.AdmissionKey()); len(got) != 0 {
 		t.Errorf("the return's visit holds %v, want no outcome from the earlier visit", got)
 	}
 
-	if err := proc.reconcileLabels(ctx, "owner", "repo", "default/apps", newVisit, bridgegithub.OutcomeFailure); err != nil {
+	if err := proc.reconcileLabels(ctx, "owner", "repo", "default/apps", newVisit, forge.OutcomeFailure); err != nil {
 		t.Fatalf("reconcileLabels for the current visit: %v", err)
 	}
-	if n := len(commenterMock.labelCalls); n != 1 || commenterMock.labelCalls[0].Outcome != bridgegithub.OutcomeFailure {
+	if n := len(commenterMock.labelCalls); n != 1 || commenterMock.labelCalls[0].Outcome != forge.OutcomeFailure {
 		t.Errorf("current visit label calls = %+v, want one flux-failed", commenterMock.labelCalls)
 	}
 }
@@ -1766,7 +1766,7 @@ func TestProcess_StaleLookupSkipsThePR(t *testing.T) {
 func TestProcess_PRLabel_SkippedHeadWithoutOutcomesWritesNothing(t *testing.T) {
 	commenterMock := &fakeCommenter{}
 	proc := New(&config.Config{PRLabelEnabled: true}, nil, nil, nil, commenterMock, nil, dedupe.NewNoExpiry(16), slog.Default())
-	proc.reassertPRLabel(context.Background(), "owner", "repo", bridgegithub.PRInfo{Number: 42, HeadSHA: "h1"})
+	proc.reassertPRLabel(context.Background(), "owner", "repo", forge.PRInfo{Number: 42, HeadSHA: "h1"})
 	if len(commenterMock.labelCalls) != 0 {
 		t.Fatalf("label written for a head without recorded outcomes: %+v", commenterMock.labelCalls)
 	}
@@ -1777,10 +1777,10 @@ func TestProcess_PRLabel_SkippedHeadWithoutOutcomesWritesNothing(t *testing.T) {
 // (nothing to retry for a commit the PR no longer carries), and not a
 // settled delivery either.
 func TestReconcileLabels_HeadMovedIsObsolete(t *testing.T) {
-	commenterMock := &fakeCommenter{labelErr: fmt.Errorf("%w: labels computed for h2, PR head is h1", bridgegithub.ErrPRHeadMoved)}
+	commenterMock := &fakeCommenter{labelErr: fmt.Errorf("%w: labels computed for h2, PR head is h1", forge.ErrPRHeadMoved)}
 	proc := New(&config.Config{PRLabelEnabled: true}, nil, nil, nil, commenterMock, nil, dedupe.NewNoExpiry(16), slog.Default())
-	err := proc.reconcileLabels(context.Background(), "owner", "repo", "default/apps", bridgegithub.PRInfo{Number: 42, HeadSHA: "h2"}, bridgegithub.OutcomeWarning)
-	if !errors.Is(err, errVisitObsolete) || !errors.Is(err, bridgegithub.ErrPRHeadMoved) {
+	err := proc.reconcileLabels(context.Background(), "owner", "repo", "default/apps", forge.PRInfo{Number: 42, HeadSHA: "h2"}, forge.OutcomeWarning)
+	if !errors.Is(err, errVisitObsolete) || !errors.Is(err, forge.ErrPRHeadMoved) {
 		t.Fatalf("reconcileLabels for a moved head = %v, want errVisitObsolete wrapping ErrPRHeadMoved", err)
 	}
 }
@@ -1797,7 +1797,7 @@ func TestDeliver_ObsoleteVisitDoesNotRetireTheScope(t *testing.T) {
 		setup func(c *fakeCommenter, cache *dedupe.Cache)
 	}{
 		{name: "label write finds the head moved", setup: func(c *fakeCommenter, _ *dedupe.Cache) {
-			c.labelErr = fmt.Errorf("%w: labels computed for h1, PR head is h2", bridgegithub.ErrPRHeadMoved)
+			c.labelErr = fmt.Errorf("%w: labels computed for h1, PR head is h2", forge.ErrPRHeadMoved)
 		}},
 	}
 	for _, visit := range obsoleteVisits {
@@ -1819,9 +1819,9 @@ func TestDeliver_ObsoleteVisitDoesNotRetireTheScope(t *testing.T) {
 			tc.setup(commenterMock, cache)
 
 			d := prDelivery{owner: "owner", repo: "repo", ns: "default", name: "legacy", body: "being removed",
-				outcome: bridgegithub.OutcomeSuccess, record: outcomeRecordSelfRemoval, retireScope: true}
+				outcome: forge.OutcomeSuccess, record: outcomeRecordSelfRemoval, retireScope: true}
 			keepMark := map[int]bool{}
-			if _, err := proc.deliver(context.Background(), d, []bridgegithub.PRInfo{{Number: 42, State: "open", HeadSHA: "h1"}}, keepMark); err != nil {
+			if _, err := proc.deliver(context.Background(), d, []forge.PRInfo{{Number: 42, State: "open", HeadSHA: "h1"}}, keepMark); err != nil {
 				t.Fatalf("deliver: %v", err)
 			}
 			if !slices.Contains(cache.PRScopes("owner", "repo", 42), "default/legacy") {
@@ -1843,12 +1843,12 @@ func TestDescopeLabel_HeadMovedListsTheScopeAgain(t *testing.T) {
 	commenterMock := &fakeCommenter{}
 	proc := New(&config.Config{PRLabelEnabled: true}, nil, nil, nil, commenterMock, nil, dedupe.NewNoExpiry(16), slog.Default())
 	ctx := context.Background()
-	pr := bridgegithub.PRInfo{Number: 42, HeadSHA: "h1"}
-	if err := proc.reconcileLabels(ctx, "owner", "repo", "default/apps", bridgegithub.PRInfo{Number: 42, HeadSHA: "h1"}, bridgegithub.OutcomeFailure); err != nil {
+	pr := forge.PRInfo{Number: 42, HeadSHA: "h1"}
+	if err := proc.reconcileLabels(ctx, "owner", "repo", "default/apps", forge.PRInfo{Number: 42, HeadSHA: "h1"}, forge.OutcomeFailure); err != nil {
 		t.Fatalf("reconcileLabels: %v", err)
 	}
 
-	commenterMock.labelErr = fmt.Errorf("%w: labels computed for h1, PR head is h2", bridgegithub.ErrPRHeadMoved)
+	commenterMock.labelErr = fmt.Errorf("%w: labels computed for h1, PR head is h2", forge.ErrPRHeadMoved)
 	proc.descopeLabel(ctx, "owner", "repo", pr, "default/apps")
 	listed, descoping, err := proc.dedupe.ReadPRScopeState("owner", "repo", 42, "default/apps")
 	if err != nil {
@@ -2077,22 +2077,22 @@ func TestProcess_ReEvalAll_RepostsPreviouslyHealthyHead(t *testing.T) {
 }
 
 func TestAggregatePRLabelOutcome(t *testing.T) {
-	f, s, w := string(bridgegithub.OutcomeFailure), string(bridgegithub.OutcomeSuccess), string(bridgegithub.OutcomeWarning)
+	f, s, w := string(forge.OutcomeFailure), string(forge.OutcomeSuccess), string(forge.OutcomeWarning)
 	cases := []struct {
 		name string
 		in   map[string]string
-		want bridgegithub.Outcome
+		want forge.Outcome
 	}{
-		{"all success", map[string]string{"a": s, "b": s}, bridgegithub.OutcomeSuccess},
-		{"any failure wins", map[string]string{"a": s, "b": f}, bridgegithub.OutcomeFailure},
-		{"failure alone", map[string]string{"a": f}, bridgegithub.OutcomeFailure},
-		{"warning blocks success", map[string]string{"a": s, "b": w}, bridgegithub.OutcomeWarning},
-		{"warning alone", map[string]string{"a": w}, bridgegithub.OutcomeWarning},
-		{"failure beats warning", map[string]string{"a": w, "b": f}, bridgegithub.OutcomeFailure},
+		{"all success", map[string]string{"a": s, "b": s}, forge.OutcomeSuccess},
+		{"any failure wins", map[string]string{"a": s, "b": f}, forge.OutcomeFailure},
+		{"failure alone", map[string]string{"a": f}, forge.OutcomeFailure},
+		{"warning blocks success", map[string]string{"a": s, "b": w}, forge.OutcomeWarning},
+		{"warning alone", map[string]string{"a": w}, forge.OutcomeWarning},
+		{"failure beats warning", map[string]string{"a": w, "b": f}, forge.OutcomeFailure},
 		// Empty/nil → OutcomeNone (clear all labels), NOT a warning: a PR with no
 		// attributed scopes must shed its labels, not acquire flux-warning.
-		{"empty", map[string]string{}, bridgegithub.OutcomeNone},
-		{"nil", nil, bridgegithub.OutcomeNone},
+		{"empty", map[string]string{}, forge.OutcomeNone},
+		{"nil", nil, forge.OutcomeNone},
 	}
 	for _, tc := range cases {
 		if got := aggregatePRLabelOutcome(tc.in); got != tc.want {
@@ -2161,23 +2161,23 @@ func TestReconcileLabels_AggregatesAcrossKustomizations(t *testing.T) {
 	cfg := &config.Config{PRLabelEnabled: true}
 	proc := New(cfg, nil, nil, nil, commenterMock, nil, dedupe.NewNoExpiry(16), slog.Default())
 	ctx := context.Background()
-	lastLabel := func() bridgegithub.Outcome {
+	lastLabel := func() forge.Outcome {
 		return commenterMock.labelCalls[len(commenterMock.labelCalls)-1].Outcome
 	}
 
 	// k1 fails on PR 42 (head h1) → flux-failed.
-	_ = proc.reconcileLabels(ctx, "o", "r", "ns/k1", bridgegithub.PRInfo{Number: 42, HeadSHA: "h1"}, bridgegithub.OutcomeFailure)
-	if lastLabel() != bridgegithub.OutcomeFailure {
+	_ = proc.reconcileLabels(ctx, "o", "r", "ns/k1", forge.PRInfo{Number: 42, HeadSHA: "h1"}, forge.OutcomeFailure)
+	if lastLabel() != forge.OutcomeFailure {
 		t.Fatalf("after k1 fails, label = %s, want failure", lastLabel())
 	}
 	// k2 succeeds on the same PR → must STAY flux-failed (k1 still red).
-	_ = proc.reconcileLabels(ctx, "o", "r", "ns/k2", bridgegithub.PRInfo{Number: 42, HeadSHA: "h1"}, bridgegithub.OutcomeSuccess)
-	if lastLabel() != bridgegithub.OutcomeFailure {
+	_ = proc.reconcileLabels(ctx, "o", "r", "ns/k2", forge.PRInfo{Number: 42, HeadSHA: "h1"}, forge.OutcomeSuccess)
+	if lastLabel() != forge.OutcomeFailure {
 		t.Fatalf("k2 success must not override k1 failure; label = %s, want failure", lastLabel())
 	}
 	// k1 recovers → every Kustomization green → flux-success.
-	_ = proc.reconcileLabels(ctx, "o", "r", "ns/k1", bridgegithub.PRInfo{Number: 42, HeadSHA: "h1"}, bridgegithub.OutcomeSuccess)
-	if lastLabel() != bridgegithub.OutcomeSuccess {
+	_ = proc.reconcileLabels(ctx, "o", "r", "ns/k1", forge.PRInfo{Number: 42, HeadSHA: "h1"}, forge.OutcomeSuccess)
+	if lastLabel() != forge.OutcomeSuccess {
 		t.Fatalf("after k1 recovers, all-green label = %s, want success", lastLabel())
 	}
 }
@@ -2194,21 +2194,21 @@ func TestReconcileLabels_HoldsSuccessUntilRosterComplete(t *testing.T) {
 	ctx := context.Background()
 
 	// Head h1: both Kustomizations report → roster learns {fast, slow}.
-	_ = proc.reconcileLabels(ctx, "o", "r", "ns/fast", bridgegithub.PRInfo{Number: 42, HeadSHA: "h1"}, bridgegithub.OutcomeSuccess)
-	_ = proc.reconcileLabels(ctx, "o", "r", "ns/slow", bridgegithub.PRInfo{Number: 42, HeadSHA: "h1"}, bridgegithub.OutcomeSuccess)
+	_ = proc.reconcileLabels(ctx, "o", "r", "ns/fast", forge.PRInfo{Number: 42, HeadSHA: "h1"}, forge.OutcomeSuccess)
+	_ = proc.reconcileLabels(ctx, "o", "r", "ns/slow", forge.PRInfo{Number: 42, HeadSHA: "h1"}, forge.OutcomeSuccess)
 	base := len(commenterMock.labelCalls)
 
 	// Head h2 (a new push): the fast scope reports success FIRST. The roster still
 	// expects `slow`, so success must be HELD — and h1's flux-success must not
 	// stay on h2, which nothing verified yet: the head reads flux-warning.
-	_ = proc.reconcileLabels(ctx, "o", "r", "ns/fast", bridgegithub.PRInfo{Number: 42, HeadSHA: "h2"}, bridgegithub.OutcomeSuccess)
-	if extra := commenterMock.labelCalls[base:]; len(extra) != 1 || extra[0].Outcome != bridgegithub.OutcomeWarning {
+	_ = proc.reconcileLabels(ctx, "o", "r", "ns/fast", forge.PRInfo{Number: 42, HeadSHA: "h2"}, forge.OutcomeSuccess)
+	if extra := commenterMock.labelCalls[base:]; len(extra) != 1 || extra[0].Outcome != forge.OutcomeWarning {
 		t.Fatalf("partial roster on the new head must write flux-warning, not keep or write flux-success; got %+v", extra)
 	}
 
 	// The slow scope then reports a failure → flux-failed written immediately.
-	_ = proc.reconcileLabels(ctx, "o", "r", "ns/slow", bridgegithub.PRInfo{Number: 42, HeadSHA: "h2"}, bridgegithub.OutcomeFailure)
-	if got := commenterMock.labelCalls[len(commenterMock.labelCalls)-1].Outcome; got != bridgegithub.OutcomeFailure {
+	_ = proc.reconcileLabels(ctx, "o", "r", "ns/slow", forge.PRInfo{Number: 42, HeadSHA: "h2"}, forge.OutcomeFailure)
+	if got := commenterMock.labelCalls[len(commenterMock.labelCalls)-1].Outcome; got != forge.OutcomeFailure {
 		t.Fatalf("expected flux-failed written immediately on the new head; got %s", got)
 	}
 }
@@ -2225,7 +2225,7 @@ type blockingLabelCommenter struct {
 	second  chan struct{}
 }
 
-func (b *blockingLabelCommenter) SetPRLabels(ctx context.Context, owner, repo string, prNumber int, headSHA string, outcome bridgegithub.Outcome) error {
+func (b *blockingLabelCommenter) SetPRLabels(ctx context.Context, owner, repo string, prNumber int, headSHA string, outcome forge.Outcome) error {
 	b.mu.Lock()
 	b.calls++
 	call := b.calls
@@ -2257,12 +2257,12 @@ func TestReconcileLabels_StaleSuccessCannotOverwriteNewerFailure(t *testing.T) {
 	wg.Add(2)
 	go func() { // scope a: success, computed and parked inside the label write
 		defer wg.Done()
-		_ = proc.reconcileLabels(ctx, "o", "r", "ns/a", bridgegithub.PRInfo{Number: 42, HeadSHA: "h1"}, bridgegithub.OutcomeSuccess)
+		_ = proc.reconcileLabels(ctx, "o", "r", "ns/a", forge.PRInfo{Number: 42, HeadSHA: "h1"}, forge.OutcomeSuccess)
 	}()
 	<-commenterMock.entered
 	go func() { // scope b: failure, recorded while a's write is in flight
 		defer wg.Done()
-		_ = proc.reconcileLabels(ctx, "o", "r", "ns/b", bridgegithub.PRInfo{Number: 42, HeadSHA: "h1"}, bridgegithub.OutcomeFailure)
+		_ = proc.reconcileLabels(ctx, "o", "r", "ns/b", forge.PRInfo{Number: 42, HeadSHA: "h1"}, forge.OutcomeFailure)
 	}()
 	// No sleep: wait until b either writes labels (no lock: fail) or is
 	// parked on the label lock inside applyPRLabel.
@@ -2283,7 +2283,7 @@ func TestReconcileLabels_StaleSuccessCannotOverwriteNewerFailure(t *testing.T) {
 	wg.Wait()
 
 	calls := commenterMock.labelCalls
-	if len(calls) == 0 || calls[len(calls)-1].Outcome != bridgegithub.OutcomeFailure {
+	if len(calls) == 0 || calls[len(calls)-1].Outcome != forge.OutcomeFailure {
 		t.Fatalf("a stale flux-success overwrote the newer flux-failed; label calls %+v", calls)
 	}
 }
@@ -2302,10 +2302,10 @@ func TestReconcileLabels_StaleSuccessAcrossReplicasIsCorrected(t *testing.T) {
 
 	done := make(chan error, 1)
 	go func() {
-		done <- replicaA.reconcileLabels(ctx, "o", "r", "ns/a", bridgegithub.PRInfo{Number: 42, HeadSHA: "h1"}, bridgegithub.OutcomeSuccess)
+		done <- replicaA.reconcileLabels(ctx, "o", "r", "ns/a", forge.PRInfo{Number: 42, HeadSHA: "h1"}, forge.OutcomeSuccess)
 	}()
 	<-commenterMock.entered
-	if err := replicaB.reconcileLabels(ctx, "o", "r", "ns/b", bridgegithub.PRInfo{Number: 42, HeadSHA: "h1"}, bridgegithub.OutcomeFailure); err != nil {
+	if err := replicaB.reconcileLabels(ctx, "o", "r", "ns/b", forge.PRInfo{Number: 42, HeadSHA: "h1"}, forge.OutcomeFailure); err != nil {
 		t.Fatalf("replica B: %v", err)
 	}
 	close(commenterMock.release)
@@ -2313,7 +2313,7 @@ func TestReconcileLabels_StaleSuccessAcrossReplicasIsCorrected(t *testing.T) {
 		t.Fatalf("replica A: %v", err)
 	}
 	calls := commenterMock.labelCalls
-	if len(calls) == 0 || calls[len(calls)-1].Outcome != bridgegithub.OutcomeFailure {
+	if len(calls) == 0 || calls[len(calls)-1].Outcome != forge.OutcomeFailure {
 		t.Fatalf("a replica's stale flux-success stayed on the PR after another replica wrote flux-failed; label calls %+v", calls)
 	}
 }
@@ -2352,12 +2352,12 @@ func TestReconcileLabels_WritesSuccessWhenRosterComplete(t *testing.T) {
 	proc := New(cfg, nil, nil, nil, commenterMock, nil, dedupe.NewNoExpiry(16), slog.Default())
 	ctx := context.Background()
 
-	_ = proc.reconcileLabels(ctx, "o", "r", "ns/fast", bridgegithub.PRInfo{Number: 42, HeadSHA: "h1"}, bridgegithub.OutcomeSuccess)
-	_ = proc.reconcileLabels(ctx, "o", "r", "ns/slow", bridgegithub.PRInfo{Number: 42, HeadSHA: "h1"}, bridgegithub.OutcomeSuccess)
+	_ = proc.reconcileLabels(ctx, "o", "r", "ns/fast", forge.PRInfo{Number: 42, HeadSHA: "h1"}, forge.OutcomeSuccess)
+	_ = proc.reconcileLabels(ctx, "o", "r", "ns/slow", forge.PRInfo{Number: 42, HeadSHA: "h1"}, forge.OutcomeSuccess)
 	// New head h2: fast first (held), then slow → now complete → success written.
-	_ = proc.reconcileLabels(ctx, "o", "r", "ns/fast", bridgegithub.PRInfo{Number: 42, HeadSHA: "h2"}, bridgegithub.OutcomeSuccess)
-	_ = proc.reconcileLabels(ctx, "o", "r", "ns/slow", bridgegithub.PRInfo{Number: 42, HeadSHA: "h2"}, bridgegithub.OutcomeSuccess)
-	if got := commenterMock.labelCalls[len(commenterMock.labelCalls)-1].Outcome; got != bridgegithub.OutcomeSuccess {
+	_ = proc.reconcileLabels(ctx, "o", "r", "ns/fast", forge.PRInfo{Number: 42, HeadSHA: "h2"}, forge.OutcomeSuccess)
+	_ = proc.reconcileLabels(ctx, "o", "r", "ns/slow", forge.PRInfo{Number: 42, HeadSHA: "h2"}, forge.OutcomeSuccess)
+	if got := commenterMock.labelCalls[len(commenterMock.labelCalls)-1].Outcome; got != forge.OutcomeSuccess {
 		t.Fatalf("expected flux-success once all rostered scopes reported for h2; got %s", got)
 	}
 }
@@ -2373,9 +2373,9 @@ func TestReconcileLabels_DeScopeReleasesHeldSuccess(t *testing.T) {
 	ctx := context.Background()
 
 	// Roster learns {fast, slow}; on head h2 only `fast` reports success → held.
-	_ = proc.reconcileLabels(ctx, "o", "r", "ns/fast", bridgegithub.PRInfo{Number: 42, HeadSHA: "h1"}, bridgegithub.OutcomeSuccess)
-	_ = proc.reconcileLabels(ctx, "o", "r", "ns/slow", bridgegithub.PRInfo{Number: 42, HeadSHA: "h1"}, bridgegithub.OutcomeSuccess)
-	_ = proc.reconcileLabels(ctx, "o", "r", "ns/fast", bridgegithub.PRInfo{Number: 42, HeadSHA: "h2"}, bridgegithub.OutcomeSuccess)
+	_ = proc.reconcileLabels(ctx, "o", "r", "ns/fast", forge.PRInfo{Number: 42, HeadSHA: "h1"}, forge.OutcomeSuccess)
+	_ = proc.reconcileLabels(ctx, "o", "r", "ns/slow", forge.PRInfo{Number: 42, HeadSHA: "h1"}, forge.OutcomeSuccess)
+	_ = proc.reconcileLabels(ctx, "o", "r", "ns/fast", forge.PRInfo{Number: 42, HeadSHA: "h2"}, forge.OutcomeSuccess)
 	base := len(commenterMock.labelCalls)
 
 	// `slow` is de-scoped (PR no longer touches it): roster shrinks to {fast},
@@ -2384,8 +2384,8 @@ func TestReconcileLabels_DeScopeReleasesHeldSuccess(t *testing.T) {
 		t.Fatalf("RemoveScopeOutcome: %v", err)
 	}
 	dd.RemovePRScope("o", "r", 42, "ns/slow")
-	_ = proc.applyPRLabel(ctx, "o", "r", bridgegithub.PRInfo{Number: 42, HeadSHA: "h2"}, bridgegithub.OutcomeNone)
-	if got := commenterMock.labelCalls[len(commenterMock.labelCalls)-1].Outcome; got != bridgegithub.OutcomeSuccess || len(commenterMock.labelCalls) == base {
+	_ = proc.applyPRLabel(ctx, "o", "r", forge.PRInfo{Number: 42, HeadSHA: "h2"}, forge.OutcomeNone)
+	if got := commenterMock.labelCalls[len(commenterMock.labelCalls)-1].Outcome; got != forge.OutcomeSuccess || len(commenterMock.labelCalls) == base {
 		t.Fatalf("expected held flux-success to release after de-scope; calls=%+v", commenterMock.labelCalls)
 	}
 }
@@ -2399,7 +2399,7 @@ func TestProcess_DeScopedPR_RemovesStaleComment(t *testing.T) {
 		prNumber: 42, prState: "open", prHeadSHA: "h1",
 		// PR now changes a DIFFERENT resource (default_other__ConfigMap), not in
 		// this Kustomization's inventory → definitive no-match.
-		prFiles: []bridgegithub.PRFile{{Path: "other.yaml", BlobSHA: "b1", Status: "modified"}},
+		prFiles: []forge.PRFile{{Path: "other.yaml", ContentRef: "b1", Status: "modified"}},
 		blobs:   map[string][]byte{"b1": []byte("apiVersion: v1\nkind: ConfigMap\nmetadata:\n  name: other\n  namespace: default\n")},
 	}
 	cfg := &config.Config{GitHubRepo: "owner/repo", LLMProvider: "none", ReadinessPollInterval: time.Millisecond, ReadinessPollTimeout: 10 * time.Millisecond}
@@ -2433,14 +2433,14 @@ func TestProcess_DeScope_ReleasesHeldSuccessWithoutHeadOutcome(t *testing.T) {
 	// default/other, which has NO outcome on this head.
 	dd.AddPRScope(owner, repo, pr, "default/apps", time.Hour)
 	dd.AddPRScope(owner, repo, pr, "default/other", time.Hour)
-	dd.PutScopeOutcome(owner, repo, pr, head, "default/apps", string(bridgegithub.OutcomeSuccess), time.Hour)
+	dd.PutScopeOutcome(owner, repo, pr, head, "default/apps", string(forge.OutcomeSuccess), time.Hour)
 
 	// The bridge processes the `other` Kustomization's event; the PR no longer
 	// declares anything in `other`'s inventory → a definitive no-match → de-scope.
 	mcpMock := &fakeMCPClient{data: []byte(kustomizationOneInventoryEntry)} // inventory: default_any__ConfigMap
 	commenterMock := &fakeCommenter{
 		prNumber: pr, prState: "open", prHeadSHA: head,
-		prFiles: []bridgegithub.PRFile{{Path: "x.yaml", BlobSHA: "b1", Status: "modified"}},
+		prFiles: []forge.PRFile{{Path: "x.yaml", ContentRef: "b1", Status: "modified"}},
 		blobs:   map[string][]byte{"b1": []byte("apiVersion: v1\nkind: ConfigMap\nmetadata:\n  name: nope\n  namespace: default\n")},
 	}
 	cfg := &config.Config{GitHubRepo: owner + "/" + repo, LLMProvider: "none", PRLabelEnabled: true, ReadinessPollInterval: time.Millisecond, ReadinessPollTimeout: 10 * time.Millisecond}
@@ -2452,7 +2452,7 @@ func TestProcess_DeScope_ReleasesHeldSuccessWithoutHeadOutcome(t *testing.T) {
 	}
 	// default/other pruned from the roster → remaining default/apps=success now
 	// covers the roster → the held flux-success is released.
-	if len(commenterMock.labelCalls) == 0 || commenterMock.labelCalls[len(commenterMock.labelCalls)-1].Outcome != bridgegithub.OutcomeSuccess {
+	if len(commenterMock.labelCalls) == 0 || commenterMock.labelCalls[len(commenterMock.labelCalls)-1].Outcome != forge.OutcomeSuccess {
 		t.Fatalf("expected held flux-success to release after de-scope pruned the roster; got %+v", commenterMock.labelCalls)
 	}
 	for _, s := range dd.PRScopes(owner, repo, pr) {
@@ -2471,12 +2471,12 @@ func TestProcess_DeScope_FailedLabelWriteIsRetried(t *testing.T) {
 	owner, repo, pr, head := "owner", "repo", 42, "h-new"
 	dd.AddPRScope(owner, repo, pr, "default/apps", time.Hour)
 	dd.AddPRScope(owner, repo, pr, "default/other", time.Hour)
-	dd.PutScopeOutcome(owner, repo, pr, head, "default/apps", string(bridgegithub.OutcomeSuccess), time.Hour)
+	dd.PutScopeOutcome(owner, repo, pr, head, "default/apps", string(forge.OutcomeSuccess), time.Hour)
 
 	mcpMock := &fakeMCPClient{data: []byte(kustomizationOneInventoryEntry)} // inventory: default_any__ConfigMap
 	commenterMock := &fakeCommenter{
 		prNumber: pr, prState: "open", prHeadSHA: head,
-		prFiles:  []bridgegithub.PRFile{{Path: "x.yaml", BlobSHA: "b1", Status: "modified"}},
+		prFiles:  []forge.PRFile{{Path: "x.yaml", ContentRef: "b1", Status: "modified"}},
 		blobs:    map[string][]byte{"b1": []byte("apiVersion: v1\nkind: ConfigMap\nmetadata:\n  name: nope\n  namespace: default\n")},
 		labelErr: errors.New("server error"),
 	}
@@ -2492,7 +2492,7 @@ func TestProcess_DeScope_FailedLabelWriteIsRetried(t *testing.T) {
 	if err := proc.Process(context.Background(), event, "srcrev"); err != nil {
 		t.Fatalf("Process (retry): %v", err)
 	}
-	if calls := commenterMock.labelCalls[before:]; len(calls) == 0 || calls[len(calls)-1].Outcome != bridgegithub.OutcomeSuccess {
+	if calls := commenterMock.labelCalls[before:]; len(calls) == 0 || calls[len(calls)-1].Outcome != forge.OutcomeSuccess {
 		t.Fatalf("the failed de-scope label write was not retried; label calls on the next event %+v", calls)
 	}
 	if slices.Contains(dd.PRScopes(owner, repo, pr), "default/other") {
@@ -2521,7 +2521,7 @@ func TestProcess_DeScope_DoesNotClearLabelsWhileRosterPending(t *testing.T) {
 	mcpMock := &fakeMCPClient{data: []byte(kustomizationOneInventoryEntry)} // inventory: default_any__ConfigMap
 	commenterMock := &fakeCommenter{
 		prNumber: pr, prState: "open", prHeadSHA: head,
-		prFiles: []bridgegithub.PRFile{{Path: "x.yaml", BlobSHA: "b1", Status: "modified"}},
+		prFiles: []forge.PRFile{{Path: "x.yaml", ContentRef: "b1", Status: "modified"}},
 		blobs:   map[string][]byte{"b1": []byte("apiVersion: v1\nkind: ConfigMap\nmetadata:\n  name: nope\n  namespace: default\n")},
 	}
 	cfg := &config.Config{GitHubRepo: owner + "/" + repo, LLMProvider: "none", PRLabelEnabled: true, ReadinessPollInterval: time.Millisecond, ReadinessPollTimeout: 10 * time.Millisecond}
@@ -2546,8 +2546,8 @@ func TestProcess_DeScope_DoesNotClearLabelsWhileRosterPending(t *testing.T) {
 	// When the LAST scope de-scopes too, the clear must go through — the PR
 	// genuinely has nothing left to say.
 	dd.RemovePRScope(owner, repo, pr, "flux-system/flux-system")
-	_ = proc.applyPRLabel(context.Background(), owner, repo, bridgegithub.PRInfo{Number: pr, HeadSHA: head}, bridgegithub.OutcomeNone)
-	if n := len(commenterMock.labelCalls); n != 1 || commenterMock.labelCalls[0].Outcome != bridgegithub.OutcomeNone {
+	_ = proc.applyPRLabel(context.Background(), owner, repo, forge.PRInfo{Number: pr, HeadSHA: head}, forge.OutcomeNone)
+	if n := len(commenterMock.labelCalls); n != 1 || commenterMock.labelCalls[0].Outcome != forge.OutcomeNone {
 		t.Fatalf("expected exactly one OutcomeNone write once the roster is empty; got %+v", commenterMock.labelCalls)
 	}
 }
@@ -2558,7 +2558,7 @@ func TestProcess_DeScopedPR_BlobErrorSuppressesCleanup(t *testing.T) {
 	mcpMock := &fakeMCPClient{data: []byte(kustomizationOneInventoryEntry)}
 	commenterMock := &fakeCommenter{
 		prNumber: 42, prState: "open", prHeadSHA: "h1",
-		prFiles:  []bridgegithub.PRFile{{Path: "other.yaml", BlobSHA: "b1", Status: "modified"}},
+		prFiles:  []forge.PRFile{{Path: "other.yaml", ContentRef: "b1", Status: "modified"}},
 		blobsErr: errors.New("github blip"), // not a rate limit → treated as no-overlap, non-definitive
 	}
 	cfg := &config.Config{GitHubRepo: "owner/repo", LLMProvider: "none", ReadinessPollInterval: time.Millisecond, ReadinessPollTimeout: 10 * time.Millisecond}
@@ -2862,7 +2862,7 @@ type fakeCommenter struct {
 	prCommentBody          string
 	prCommentKustomization string // "<ns>/<name>" of the most recent post
 	prErr                  error
-	prFiles                []bridgegithub.PRFile // files returned by ListPRFiles; default = one matching-any blob
+	prFiles                []forge.PRFile // files returned by ListPRFiles; default = one matching-any blob
 	prFilesErr             error
 	prLabels               []string
 	prNumber               int
@@ -2871,7 +2871,7 @@ type fakeCommenter struct {
 	repo                   string
 
 	// blobs maps blob-SHA → YAML content for GetBlobContent. Tests set
-	// this together with the corresponding prFiles BlobSHA values.
+	// this together with the corresponding prFiles ContentRef values.
 	// Missing entries return ("", nil) which the processor treats as
 	// "file declares no resources" → no inventory match.
 	blobs    map[string][]byte
@@ -2898,8 +2898,8 @@ type fakeCommenter struct {
 	// overrides the single-PR fields above. FindPRsForCommit returns the
 	// entire slice; ListPRFiles consults `filesByPR` keyed by PR number;
 	// PostOrUpdateComment records every (number, scope) pair into `posts`.
-	prs          []bridgegithub.PRInfo
-	filesByPR    map[int][]bridgegithub.PRFile
+	prs          []forge.PRInfo
+	filesByPR    map[int][]forge.PRFile
 	posts        []postRecord
 	removeCalls  []postRecord // (scope, PR) pairs RemoveComment was called for
 	removeErr    error
@@ -2946,7 +2946,7 @@ func (f *fakeCommenter) LivePRHead(_ context.Context, _, _ string, prNumber int)
 type labelCall struct {
 	Number  int
 	HeadSHA string
-	Outcome bridgegithub.Outcome
+	Outcome forge.Outcome
 }
 
 type postRecord struct {
@@ -2955,7 +2955,7 @@ type postRecord struct {
 	Body          string
 }
 
-func (f *fakeCommenter) FindPRsForCommit(_ context.Context, owner, repo, _ string) ([]bridgegithub.PRInfo, error) {
+func (f *fakeCommenter) FindPRsForCommit(_ context.Context, owner, repo, _ string) ([]forge.PRInfo, error) {
 	f.findCalls++
 	f.owner = owner
 	f.repo = repo
@@ -2963,7 +2963,7 @@ func (f *fakeCommenter) FindPRsForCommit(_ context.Context, owner, repo, _ strin
 		return nil, f.prErr
 	}
 	if f.prs != nil {
-		return append([]bridgegithub.PRInfo(nil), f.prs...), nil
+		return append([]forge.PRInfo(nil), f.prs...), nil
 	}
 	if f.prNumber == 0 {
 		return nil, nil
@@ -2972,10 +2972,11 @@ func (f *fakeCommenter) FindPRsForCommit(_ context.Context, owner, repo, _ strin
 	if state == "" {
 		state = "open"
 	}
-	return []bridgegithub.PRInfo{{Number: f.prNumber, State: state, Merged: f.merged, Labels: f.prLabels, HeadSHA: f.prHeadSHA, BaseSHA: f.prBaseSHA}}, nil
+	return []forge.PRInfo{{Number: f.prNumber, State: state, Merged: f.merged, Labels: f.prLabels, HeadSHA: f.prHeadSHA, BaseSHA: f.prBaseSHA}}, nil
 }
 
-func (f *fakeCommenter) ListPRFiles(_ context.Context, _, _ string, prNumber int, _ string) ([]bridgegithub.PRFile, error) {
+func (f *fakeCommenter) ListPRFiles(_ context.Context, _, _ string, pr forge.PRInfo) ([]forge.PRFile, error) {
+	prNumber := pr.Number
 	f.listFileHits = append(f.listFileHits, prNumber)
 	if f.prFilesErr != nil {
 		return nil, f.prFilesErr
@@ -2990,16 +2991,16 @@ func (f *fakeCommenter) ListPRFiles(_ context.Context, _, _ string, prNumber int
 		// Default: single file with a blob SHA that maps to a "matches
 		// anything in inventory" payload. Tests that care about real
 		// inventory matching pass explicit prFiles + blobs.
-		return []bridgegithub.PRFile{{Path: "any.yaml", BlobSHA: "default-blob", Status: "modified"}}, nil
+		return []forge.PRFile{{Path: "any.yaml", ContentRef: "default-blob", Status: "modified"}}, nil
 	}
 	return f.prFiles, nil
 }
 
-// BlobResourceIDs mirrors the real commenter: it derives the declared
+// FileResourceIDs mirrors the real commenter: it derives the declared
 // resource IDs from the blob bytes (same fixtures the tests already set up via
 // `blobs`), parsing with the production ResourceIDsFromYAML so test inputs and
 // real behaviour stay in lockstep.
-func (f *fakeCommenter) BlobResourceIDs(_ context.Context, _, _, sha string) ([]string, error) {
+func (f *fakeCommenter) FileResourceIDs(_ context.Context, _, _, sha string) ([]string, error) {
 	if f.blobsErr != nil {
 		return nil, f.blobsErr
 	}
@@ -3059,7 +3060,7 @@ func (f *fakeCommenter) RemoveComment(_ context.Context, _, _, ns, name string, 
 	return f.removeErr
 }
 
-func (f *fakeCommenter) SetPRLabels(_ context.Context, _, _ string, prNumber int, headSHA string, outcome bridgegithub.Outcome) error {
+func (f *fakeCommenter) SetPRLabels(_ context.Context, _, _ string, prNumber int, headSHA string, outcome forge.Outcome) error {
 	f.labelCalls = append(f.labelCalls, labelCall{Number: prNumber, HeadSHA: headSHA, Outcome: outcome})
 	if f.onSetPRLabels != nil {
 		f.onSetPRLabels()
@@ -3231,13 +3232,13 @@ func TestProcess_DeScope_DeferredOnErrorEvent(t *testing.T) {
 	owner, repo, pr, head := "owner", "repo", 42, "h1"
 	// The PR previously failed for this scope: outcome + roster recorded.
 	dd.AddPRScope(owner, repo, pr, "default/apps", time.Hour)
-	dd.PutScopeOutcome(owner, repo, pr, head, "default/apps", string(bridgegithub.OutcomeFailure), time.Hour)
+	dd.PutScopeOutcome(owner, repo, pr, head, "default/apps", string(forge.OutcomeFailure), time.Hour)
 
 	mcpMock := &fakeMCPClient{data: []byte(kustomizationOneInventoryEntry)} // inventory: default_any__ConfigMap
 	commenterMock := &fakeCommenter{
 		prNumber: pr, prState: "open", prHeadSHA: head,
 		// The PR's file no longer matches the (failing) inventory.
-		prFiles: []bridgegithub.PRFile{{Path: "x.yaml", BlobSHA: "b1", Status: "modified"}},
+		prFiles: []forge.PRFile{{Path: "x.yaml", ContentRef: "b1", Status: "modified"}},
 		blobs:   map[string][]byte{"b1": []byte("apiVersion: v1\nkind: ConfigMap\nmetadata:\n  name: nope\n  namespace: default\n")},
 	}
 	cfg := &config.Config{GitHubRepo: owner + "/" + repo, LLMProvider: "none", PRLabelEnabled: true, ReadinessPollInterval: time.Millisecond, ReadinessPollTimeout: 10 * time.Millisecond}
@@ -3256,7 +3257,7 @@ func TestProcess_DeScope_DeferredOnErrorEvent(t *testing.T) {
 	if len(commenterMock.labelCalls) != 0 {
 		t.Fatalf("error-event no-match must not touch labels; got %+v", commenterMock.labelCalls)
 	}
-	if outcomes := dd.ScopeOutcomes(owner, repo, pr, head); outcomes["default/apps"] != string(bridgegithub.OutcomeFailure) {
+	if outcomes := dd.ScopeOutcomes(owner, repo, pr, head); outcomes["default/apps"] != string(forge.OutcomeFailure) {
 		t.Fatalf("failure outcome must survive the error event; got %+v", outcomes)
 	}
 }
@@ -3269,12 +3270,12 @@ func TestProcess_DeScope_DeferredOnEmptyInventory(t *testing.T) {
 	dd := dedupe.NewNoExpiry(16)
 	owner, repo, pr, head := "owner", "repo", 42, "h1"
 	dd.AddPRScope(owner, repo, pr, "default/apps", time.Hour)
-	dd.PutScopeOutcome(owner, repo, pr, head, "default/apps", string(bridgegithub.OutcomeFailure), time.Hour)
+	dd.PutScopeOutcome(owner, repo, pr, head, "default/apps", string(forge.OutcomeFailure), time.Hour)
 
 	mcpMock := &fakeMCPClient{data: []byte(kustomizationEmptyInventory)}
 	commenterMock := &fakeCommenter{
 		prNumber: pr, prState: "open", prHeadSHA: head,
-		prFiles: []bridgegithub.PRFile{{Path: "x.yaml", BlobSHA: "b1", Status: "modified"}},
+		prFiles: []forge.PRFile{{Path: "x.yaml", ContentRef: "b1", Status: "modified"}},
 		blobs:   map[string][]byte{"b1": []byte("apiVersion: v1\nkind: ConfigMap\nmetadata:\n  name: any\n  namespace: default\n")},
 	}
 	cfg := &config.Config{GitHubRepo: owner + "/" + repo, LLMProvider: "none", PRLabelEnabled: true, ReadinessPollInterval: time.Millisecond, ReadinessPollTimeout: 10 * time.Millisecond}
@@ -3287,7 +3288,7 @@ func TestProcess_DeScope_DeferredOnEmptyInventory(t *testing.T) {
 	if len(commenterMock.removeCalls) != 0 {
 		t.Fatalf("empty-inventory no-match must not remove the comment; got %+v", commenterMock.removeCalls)
 	}
-	if outcomes := dd.ScopeOutcomes(owner, repo, pr, head); outcomes["default/apps"] != string(bridgegithub.OutcomeFailure) {
+	if outcomes := dd.ScopeOutcomes(owner, repo, pr, head); outcomes["default/apps"] != string(forge.OutcomeFailure) {
 		t.Fatalf("failure outcome must survive the empty-inventory event; got %+v", outcomes)
 	}
 }
@@ -3299,12 +3300,12 @@ func TestProcess_DeScope_DeferredOnReadyFalseInfoEvent(t *testing.T) {
 	dd := dedupe.NewNoExpiry(16)
 	owner, repo, pr, head := "owner", "repo", 42, "h1"
 	dd.AddPRScope(owner, repo, pr, "default/apps", time.Hour)
-	dd.PutScopeOutcome(owner, repo, pr, head, "default/apps", string(bridgegithub.OutcomeFailure), time.Hour)
+	dd.PutScopeOutcome(owner, repo, pr, head, "default/apps", string(forge.OutcomeFailure), time.Hour)
 
 	mcpMock := &fakeMCPClient{data: []byte(kustomizationFailingReady)}
 	commenterMock := &fakeCommenter{
 		prNumber: pr, prState: "open", prHeadSHA: head,
-		prFiles: []bridgegithub.PRFile{{Path: "x.yaml", BlobSHA: "b1", Status: "modified"}},
+		prFiles: []forge.PRFile{{Path: "x.yaml", ContentRef: "b1", Status: "modified"}},
 		blobs:   map[string][]byte{"b1": []byte("apiVersion: v1\nkind: ConfigMap\nmetadata:\n  name: nope\n  namespace: default\n")},
 	}
 	cfg := &config.Config{GitHubRepo: owner + "/" + repo, LLMProvider: "none", PRLabelEnabled: true, ReadinessPollInterval: time.Millisecond, ReadinessPollTimeout: 10 * time.Millisecond}
@@ -3320,7 +3321,7 @@ func TestProcess_DeScope_DeferredOnReadyFalseInfoEvent(t *testing.T) {
 	if len(commenterMock.removeCalls) != 0 {
 		t.Fatalf("Ready=False no-match must not remove the comment; got %+v", commenterMock.removeCalls)
 	}
-	if outcomes := dd.ScopeOutcomes(owner, repo, pr, head); outcomes["default/apps"] != string(bridgegithub.OutcomeFailure) {
+	if outcomes := dd.ScopeOutcomes(owner, repo, pr, head); outcomes["default/apps"] != string(forge.OutcomeFailure) {
 		t.Fatalf("failure outcome must survive the Ready=False info event; got %+v", outcomes)
 	}
 }
@@ -3332,14 +3333,14 @@ func TestProcess_DeScope_DeferredOnIncompleteParse(t *testing.T) {
 	dd := dedupe.NewNoExpiry(16)
 	owner, repo, pr, head := "owner", "repo", 42, "h1"
 	dd.AddPRScope(owner, repo, pr, "default/apps", time.Hour)
-	dd.PutScopeOutcome(owner, repo, pr, head, "default/apps", string(bridgegithub.OutcomeFailure), time.Hour)
+	dd.PutScopeOutcome(owner, repo, pr, head, "default/apps", string(forge.OutcomeFailure), time.Hour)
 
 	mcpMock := &fakeMCPClient{data: []byte(kustomizationOneInventoryEntry)}
 	commenterMock := &fakeCommenter{
 		prNumber: pr, prState: "open", prHeadSHA: head,
 		// A base ref, so the no-base-ref rule for empty heads doesn't decide.
 		prBaseSHA: "base-sha",
-		prFiles:   []bridgegithub.PRFile{{Path: "x.yaml", BlobSHA: "b1", Status: "modified"}},
+		prFiles:   []forge.PRFile{{Path: "x.yaml", ContentRef: "b1", Status: "modified"}},
 		blobs: map[string][]byte{"b1": []byte("apiVersion: v1\nkind: List\nitems:\n" +
 			"- apiVersion: v1\n  kind: ConfigMap\n  metadata:\n    name: any\n    namespace: default\n")},
 	}
@@ -3356,7 +3357,7 @@ func TestProcess_DeScope_DeferredOnIncompleteParse(t *testing.T) {
 	if len(commenterMock.removeCalls) != 0 {
 		t.Fatalf("an incompletely parsed file's no-match must not remove the comment; got %+v", commenterMock.removeCalls)
 	}
-	if outcomes := dd.ScopeOutcomes(owner, repo, pr, head); outcomes["default/apps"] != string(bridgegithub.OutcomeFailure) {
+	if outcomes := dd.ScopeOutcomes(owner, repo, pr, head); outcomes["default/apps"] != string(forge.OutcomeFailure) {
 		t.Fatalf("failure outcome must survive; got %+v", outcomes)
 	}
 }
@@ -3367,12 +3368,12 @@ func TestProcess_DeScope_RunsOnTrustedInventory(t *testing.T) {
 	dd := dedupe.NewNoExpiry(16)
 	owner, repo, pr, head := "owner", "repo", 42, "h1"
 	dd.AddPRScope(owner, repo, pr, "default/apps", time.Hour)
-	dd.PutScopeOutcome(owner, repo, pr, head, "default/apps", string(bridgegithub.OutcomeFailure), time.Hour)
+	dd.PutScopeOutcome(owner, repo, pr, head, "default/apps", string(forge.OutcomeFailure), time.Hour)
 
 	mcpMock := &fakeMCPClient{data: []byte(kustomizationOneInventoryEntry)}
 	commenterMock := &fakeCommenter{
 		prNumber: pr, prState: "open", prHeadSHA: head,
-		prFiles: []bridgegithub.PRFile{{Path: "x.yaml", BlobSHA: "b1", Status: "modified"}},
+		prFiles: []forge.PRFile{{Path: "x.yaml", ContentRef: "b1", Status: "modified"}},
 		blobs:   map[string][]byte{"b1": []byte("apiVersion: v1\nkind: ConfigMap\nmetadata:\n  name: nope\n  namespace: default\n")},
 	}
 	cfg := &config.Config{GitHubRepo: owner + "/" + repo, LLMProvider: "none", PRLabelEnabled: true, ReadinessPollInterval: time.Millisecond, ReadinessPollTimeout: 10 * time.Millisecond}
@@ -3444,7 +3445,7 @@ func TestProcess_ErrorEvent_HealthyInventoryIsStillFailure(t *testing.T) {
 	if !strings.Contains(body, "reconciliation failed: Elasticsearch/backstage/elasticsearch dry-run failed") {
 		t.Errorf("summary must lead with the reconcile failure; got %q", body)
 	}
-	if n := len(commenterMock.labelCalls); n == 0 || commenterMock.labelCalls[n-1].Outcome != bridgegithub.OutcomeFailure {
+	if n := len(commenterMock.labelCalls); n == 0 || commenterMock.labelCalls[n-1].Outcome != forge.OutcomeFailure {
 		t.Fatalf("expected flux-failed label; got %+v", commenterMock.labelCalls)
 	}
 }
@@ -3478,7 +3479,7 @@ func TestProcess_ReadyConditionFalse_ForcesFailure(t *testing.T) {
 	if body := commenterMock.posts[0].Body; !strings.Contains(body, "reconciliation failed: dry-run failed") {
 		t.Errorf("summary must surface the Ready=False message; got %q", body)
 	}
-	if n := len(commenterMock.labelCalls); n == 0 || commenterMock.labelCalls[n-1].Outcome != bridgegithub.OutcomeFailure {
+	if n := len(commenterMock.labelCalls); n == 0 || commenterMock.labelCalls[n-1].Outcome != forge.OutcomeFailure {
 		t.Fatalf("expected flux-failed label; got %+v", commenterMock.labelCalls)
 	}
 }
@@ -4001,11 +4002,11 @@ func TestRolloutInProgress(t *testing.T) {
 		return r
 	}
 	rows := func(r ...readiness.ResourceStatus) []readiness.ResourceStatus { return r }
-	warning := bridgegithub.OutcomeWarning
+	warning := forge.OutcomeWarning
 
 	tests := []struct {
 		name     string
-		outcome  bridgegithub.Outcome
+		outcome  forge.Outcome
 		statuses []readiness.ResourceStatus
 		pods     []readiness.ResourceStatus
 		noScan   bool
@@ -4024,8 +4025,8 @@ func TestRolloutInProgress(t *testing.T) {
 		// namespace, none of which was scanned.
 		{name: "cluster-scoped row", outcome: warning,
 			statuses: rows(readiness.ResourceStatus{Kind: "ClusterDatabase", Name: "db", Status: "InProgress"})},
-		{name: "success is not a rollout", outcome: bridgegithub.OutcomeSuccess, statuses: rows(current)},
-		{name: "failure is not a rollout", outcome: bridgegithub.OutcomeFailure, statuses: rows(inProgress)},
+		{name: "success is not a rollout", outcome: forge.OutcomeSuccess, statuses: rows(current)},
+		{name: "failure is not a rollout", outcome: forge.OutcomeFailure, statuses: rows(inProgress)},
 		{name: "dependency wait", outcome: warning, statuses: rows(current), waiting: true},
 		{name: "HelmRelease children unseen", outcome: warning, statuses: rows(current), pending: true},
 		{name: "Terminating row", outcome: warning, statuses: rows(readiness.ResourceStatus{Status: "Terminating"})},
@@ -4120,7 +4121,7 @@ func TestProcess_PrunedDeletion_EndsHealthyNotTimedOut(t *testing.T) {
 		prNumber: 42, prState: "open", prHeadSHA: "h1",
 		// The PR declares keepme (still in inventory) and previously declared
 		// deleteme — the deletion under test.
-		prFiles: []bridgegithub.PRFile{{Path: "keep.yaml", BlobSHA: "b1", Status: "modified"}},
+		prFiles: []forge.PRFile{{Path: "keep.yaml", ContentRef: "b1", Status: "modified"}},
 		blobs:   map[string][]byte{"b1": []byte(keepmeConfigMapYAML)},
 	}
 	cfg := &config.Config{
@@ -4144,7 +4145,7 @@ func TestProcess_PrunedDeletion_EndsHealthyNotTimedOut(t *testing.T) {
 	if strings.Contains(body, "deleteme") {
 		t.Errorf("pruned resource must not appear in the comment; got %q", body)
 	}
-	if n := len(commenterMock.labelCalls); n == 0 || commenterMock.labelCalls[n-1].Outcome != bridgegithub.OutcomeSuccess {
+	if n := len(commenterMock.labelCalls); n == 0 || commenterMock.labelCalls[n-1].Outcome != forge.OutcomeSuccess {
 		t.Fatalf("want flux-success label; got %+v", commenterMock.labelCalls)
 	}
 }
@@ -4274,7 +4275,7 @@ func TestProcess_CronJobGapSample_StaysFailed(t *testing.T) {
 	if !strings.Contains(body, "workload(s) failed") || strings.Contains(body, "pod(s) failed") {
 		t.Errorf("summary must say workload(s), not pod(s), for Job-condition failures; got %q", body)
 	}
-	if n := len(commenterMock.labelCalls); n == 0 || commenterMock.labelCalls[n-1].Outcome != bridgegithub.OutcomeFailure {
+	if n := len(commenterMock.labelCalls); n == 0 || commenterMock.labelCalls[n-1].Outcome != forge.OutcomeFailure {
 		t.Fatalf("want flux-failed despite the clean pod sample; got %+v", commenterMock.labelCalls)
 	}
 }
@@ -4543,7 +4544,7 @@ status:
 		if !strings.Contains(body, "waiting on a dependency: dependency 'flux-system/cluster-base' is not ready") {
 			t.Errorf("summary must lead with the dependency wait; got %q", body)
 		}
-		if n := len(c.labelCalls); n == 0 || c.labelCalls[n-1].Outcome != bridgegithub.OutcomeWarning {
+		if n := len(c.labelCalls); n == 0 || c.labelCalls[n-1].Outcome != forge.OutcomeWarning {
 			t.Fatalf("want flux-warning label; got %+v", c.labelCalls)
 		}
 	}
@@ -4588,7 +4589,7 @@ func TestProcess_ExhaustedPR_PiggybacksOnSiblingAnalysis(t *testing.T) {
 		resources: map[string][]byte{"v1|ConfigMap|any|default": []byte(healthyConfigMapYAML)},
 	}
 	commenterMock := &fakeCommenter{
-		prs: []bridgegithub.PRInfo{{Number: 42, State: "open", HeadSHA: "h-old"}},
+		prs: []forge.PRInfo{{Number: 42, State: "open", HeadSHA: "h-old"}},
 	}
 	cfg := &config.Config{
 		GitHubRepo: "owner/repo", LLMProvider: "none",
@@ -4618,7 +4619,7 @@ func TestProcess_ExhaustedPR_PiggybacksOnSiblingAnalysis(t *testing.T) {
 
 	// A sibling PR with a fresh budget appears: its analysis runs, and the
 	// exhausted PR receives the same body as a piggyback delivery.
-	commenterMock.prs = append(commenterMock.prs, bridgegithub.PRInfo{Number: 50, State: "open", HeadSHA: "h-new"})
+	commenterMock.prs = append(commenterMock.prs, forge.PRInfo{Number: 50, State: "open", HeadSHA: "h-new"})
 	if err := proc.Process(context.Background(), event, "srcrev"); err != nil {
 		t.Fatalf("Process with sibling: %v", err)
 	}
@@ -4759,7 +4760,7 @@ func TestProcess_PiggybackMarkRolledBackOnPipelineError(t *testing.T) {
 		resources: map[string][]byte{"v1|ConfigMap|any|default": []byte(healthyConfigMapYAML)},
 	}
 	commenterMock := &fakeCommenter{
-		prs: []bridgegithub.PRInfo{{Number: 42, State: "open", HeadSHA: "h-old"}},
+		prs: []forge.PRInfo{{Number: 42, State: "open", HeadSHA: "h-old"}},
 	}
 	cfg := &config.Config{
 		GitHubRepo: "owner/repo", LLMProvider: "none",
@@ -4790,7 +4791,7 @@ func TestProcess_PiggybackMarkRolledBackOnPipelineError(t *testing.T) {
 
 	// A sibling arrives; PR 42 is exhausted → piggyback. The delivery FAILS,
 	// so the whole pipeline errors — BOTH marks must roll back.
-	commenterMock.prs = append(commenterMock.prs, bridgegithub.PRInfo{Number: 50, State: "open", HeadSHA: "h-new"})
+	commenterMock.prs = append(commenterMock.prs, forge.PRInfo{Number: 50, State: "open", HeadSHA: "h-new"})
 	dd.ForgetPR("default", "apps", 42, "h-old")
 	commenterMock.postErr = errors.New("github down")
 	if err := proc.Process(context.Background(), event, "srcrev"); err == nil {
@@ -4838,7 +4839,7 @@ status:
 		commenterMock := &fakeCommenter{
 			prNumber: 42, prState: "open", prHeadSHA: "h1",
 			// The PR's lone change is the REMOVED CronJob manifest.
-			prFiles: []bridgegithub.PRFile{{Path: "cleanup-cj.yaml", BlobSHA: "b1", Status: "removed"}},
+			prFiles: []forge.PRFile{{Path: "cleanup-cj.yaml", ContentRef: "b1", Status: "removed"}},
 			blobs:   map[string][]byte{"b1": deletedCronJobYAML},
 		}
 		dd := dedupe.NewNoExpiry(16)
@@ -4896,7 +4897,7 @@ func TestProcess_StalePiggybackComment_BlocksLLMSkip(t *testing.T) {
 	}
 	analyzerMock := &fakeAnalyzer{result: "## Kustomization Status\nbroken\n## Root Cause\nproof\n## Next steps to fix\n1. fix"}
 	commenterMock := &fakeCommenter{
-		prs:           []bridgegithub.PRInfo{{Number: 42, State: "open", HeadSHA: "h-old"}},
+		prs:           []forge.PRInfo{{Number: 42, State: "open", HeadSHA: "h-old"}},
 		stabilityKeys: map[int]string{},
 	}
 	cfg := &config.Config{
@@ -4921,7 +4922,7 @@ func TestProcess_StalePiggybackComment_BlocksLLMSkip(t *testing.T) {
 		}
 		time.Sleep(3 * time.Millisecond)
 	}
-	commenterMock.prs = append(commenterMock.prs, bridgegithub.PRInfo{Number: 50, State: "open", HeadSHA: "h-new"})
+	commenterMock.prs = append(commenterMock.prs, forge.PRInfo{Number: 50, State: "open", HeadSHA: "h-new"})
 	if err := proc.Process(context.Background(), event, "srcrev"); err != nil {
 		t.Fatalf("sibling Process: %v", err)
 	}

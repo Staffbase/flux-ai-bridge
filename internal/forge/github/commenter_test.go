@@ -34,7 +34,8 @@ import (
 	"time"
 
 	"github.com/staffbase/flux-ai-bridge/internal/fetchcache"
-	bridgegithub "github.com/staffbase/flux-ai-bridge/internal/github"
+	"github.com/staffbase/flux-ai-bridge/internal/forge"
+	bridgegithub "github.com/staffbase/flux-ai-bridge/internal/forge/github"
 )
 
 // All tests now use GitHub App auth because the bridge dropped PAT support.
@@ -99,7 +100,7 @@ func servePRWithoutHead(mux *http.ServeMux) {
 	})
 }
 
-func newCommenter(t *testing.T, mux *http.ServeMux) *bridgegithub.Commenter {
+func newCommenter(t *testing.T, mux *http.ServeMux) *forge.Commenter {
 	t.Helper()
 	serveAppIdentity(mux)
 	servePRWithoutHead(mux)
@@ -122,7 +123,7 @@ func newCommenter(t *testing.T, mux *http.ServeMux) *bridgegithub.Commenter {
 	})
 	srv := httptest.NewServer(mux)
 	t.Cleanup(srv.Close)
-	c, err := bridgegithub.NewCommenter(appAuth(t, srv.URL+"/"), bridgegithub.Options{})
+	c, err := newCommenterFrom(appAuth(t, srv.URL+"/"), forge.Options{})
 	if err != nil {
 		t.Fatalf("NewCommenter: %v", err)
 	}
@@ -130,7 +131,7 @@ func newCommenter(t *testing.T, mux *http.ServeMux) *bridgegithub.Commenter {
 }
 
 func TestNewCommenter_NoBaseURL(t *testing.T) {
-	_, err := bridgegithub.NewCommenter(appAuth(t, ""), bridgegithub.Options{})
+	_, err := newCommenterFrom(appAuth(t, ""), forge.Options{})
 	if err != nil {
 		t.Fatalf("unexpected error with empty baseURL: %v", err)
 	}
@@ -139,7 +140,7 @@ func TestNewCommenter_NoBaseURL(t *testing.T) {
 func TestNewCommenter_EnterpriseURL(t *testing.T) {
 	srv := httptest.NewServer(http.NewServeMux())
 	defer srv.Close()
-	_, err := bridgegithub.NewCommenter(appAuth(t, srv.URL+"/"), bridgegithub.Options{})
+	_, err := newCommenterFrom(appAuth(t, srv.URL+"/"), forge.Options{})
 	if err != nil {
 		t.Fatalf("NewCommenter with enterprise URL: %v", err)
 	}
@@ -196,7 +197,7 @@ func TestNewCommenter_FollowsSameOriginRedirect(t *testing.T) {
 }
 
 func TestFindPRsForCommit_EmptySHA(t *testing.T) {
-	c, err := bridgegithub.NewCommenter(appAuth(t, ""), bridgegithub.Options{})
+	c, err := newCommenterFrom(appAuth(t, ""), forge.Options{})
 	if err != nil {
 		t.Fatalf("NewCommenter: %v", err)
 	}
@@ -296,10 +297,10 @@ func TestFindPRsForCommit_WalkFailureKeepsDirectMatches(t *testing.T) {
 		_ = json.NewEncoder(w).Encode([]map[string]any{{"number": 7, "state": "open"}})
 	})
 	serveNonMergeCommit(mux, "dev0000")
-	c := newCommenterWithOptions(t, mux, bridgegithub.Options{Cache: fetchcache.NewLRU(64)})
+	c := newCommenterWithOptions(t, mux, forge.Options{Cache: fetchcache.NewLRU(64)})
 	ctx := context.Background()
 
-	numbers := func(prs []bridgegithub.PRInfo) []int {
+	numbers := func(prs []forge.PRInfo) []int {
 		var out []int
 		for _, pr := range prs {
 			out = append(out, pr.Number)
@@ -355,7 +356,7 @@ func TestFindPRsForCommit_CachesWholeResult(t *testing.T) {
 		_ = json.NewEncoder(w).Encode(map[string]any{"sha": sha, "parents": []map[string]any{{"sha": "older"}}})
 	})
 
-	c := newCommenterWithOptions(t, mux, bridgegithub.Options{Cache: fetchcache.NewLRU(64)})
+	c := newCommenterWithOptions(t, mux, forge.Options{Cache: fetchcache.NewLRU(64)})
 	ctx := context.Background()
 
 	prs1, err := c.FindPRsForCommit(ctx, "owner", "repo", mergeSHA)
@@ -428,7 +429,7 @@ func TestFindPRsForCommit_CoalescesConcurrent(t *testing.T) {
 	})
 
 	gets := &walkGets{Cache: fetchcache.NewLRU(64)}
-	c := newCommenterWithOptions(t, mux, bridgegithub.Options{Cache: gets})
+	c := newCommenterWithOptions(t, mux, forge.Options{Cache: gets})
 	ctx := context.Background()
 	// Registered after the server's cleanup, so it runs first: a failed
 	// assertion must not leave the handler parked and Close waiting on it.
@@ -436,7 +437,7 @@ func TestFindPRsForCommit_CoalescesConcurrent(t *testing.T) {
 	t.Cleanup(func() { releaseOnce.Do(func() { close(release) }) })
 
 	type result struct {
-		prs []bridgegithub.PRInfo
+		prs []forge.PRInfo
 		err error
 	}
 	results := make(chan result, callers)
@@ -568,7 +569,7 @@ func parkedWalkMux(entered chan<- struct{}, park func(*http.Request)) *http.Serv
 func TestFindPRsForCommit_WaiterCancelStopsWaiting(t *testing.T) {
 	entered, release := make(chan struct{}), make(chan struct{})
 	gets := &walkGets{Cache: fetchcache.NewLRU(64)}
-	c := newCommenterWithOptions(t, parkedWalkMux(entered, func(*http.Request) { <-release }), bridgegithub.Options{Cache: gets})
+	c := newCommenterWithOptions(t, parkedWalkMux(entered, func(*http.Request) { <-release }), forge.Options{Cache: gets})
 	var releaseOnce sync.Once
 	t.Cleanup(func() { releaseOnce.Do(func() { close(release) }) })
 
@@ -608,7 +609,7 @@ func TestFindPRsForCommit_WaiterCancelStopsWaiting(t *testing.T) {
 func TestFindPRsForCommit_WaiterSurvivesLeaderCancel(t *testing.T) {
 	entered := make(chan struct{})
 	gets := &walkGets{Cache: fetchcache.NewLRU(64)}
-	c := newCommenterWithOptions(t, parkedWalkMux(entered, func(r *http.Request) { <-r.Context().Done() }), bridgegithub.Options{Cache: gets})
+	c := newCommenterWithOptions(t, parkedWalkMux(entered, func(r *http.Request) { <-r.Context().Done() }), forge.Options{Cache: gets})
 
 	leaderCtx, cancelLeader := context.WithCancel(context.Background())
 	defer cancelLeader()
@@ -620,7 +621,7 @@ func TestFindPRsForCommit_WaiterSurvivesLeaderCancel(t *testing.T) {
 	waitClosed(t, entered, "leader never entered the walk")
 
 	type result struct {
-		prs []bridgegithub.PRInfo
+		prs []forge.PRInfo
 		err error
 	}
 	waiterDone := make(chan result, 1)
@@ -671,7 +672,7 @@ func TestFindPRsForCommit_WalkEntryExpiresWithItsOldestLookup(t *testing.T) {
 	const ttl, wait = 400 * time.Millisecond, 200 * time.Millisecond
 	mux := parkedWalkMux(make(chan struct{}), func(*http.Request) {})
 	cache := &walkPutTTLs{Cache: fetchcache.NewLRU(64)}
-	c := newCommenterWithOptions(t, mux, bridgegithub.Options{Cache: cache, PRsForCommitTTL: ttl})
+	c := newCommenterWithOptions(t, mux, forge.Options{Cache: cache, PRsForCommitTTL: ttl})
 	ctx := context.Background()
 
 	if _, err := c.FindPRsForCommit(ctx, "owner", "repo", "merge0001"); err != nil {
@@ -721,7 +722,7 @@ func TestListPRsForCommit_NegativeCaches(t *testing.T) {
 	})
 
 	cache := fetchcache.NewLRU(16)
-	c := newCommenterWithOptions(t, mux, bridgegithub.Options{Cache: cache})
+	c := newCommenterWithOptions(t, mux, forge.Options{Cache: cache})
 	ctx := context.Background()
 
 	for i := 0; i < 5; i++ {
@@ -1443,7 +1444,7 @@ func TestPostOrUpdateComment_KeepHistory_DoesNotDelete(t *testing.T) {
 	srv := httptest.NewServer(mux)
 	t.Cleanup(srv.Close)
 
-	c, err := bridgegithub.NewCommenter(appAuth(t, srv.URL+"/"), bridgegithub.Options{KeepCommentHistory: true})
+	c, err := newCommenterFrom(appAuth(t, srv.URL+"/"), forge.Options{KeepCommentHistory: true})
 	if err != nil {
 		t.Fatalf("NewCommenter: %v", err)
 	}
@@ -1464,18 +1465,18 @@ func TestPostOrUpdateComment_KeepHistory_DoesNotDelete(t *testing.T) {
 // without needing Contents:Write.
 
 func TestNewCommenter_AppMissingPrivateKey(t *testing.T) {
-	_, err := bridgegithub.NewCommenter(bridgegithub.AuthConfig{
+	_, err := newCommenterFrom(bridgegithub.AuthConfig{
 		AppID:          12345,
 		InstallationID: 67890,
 		// AppPrivateKeyPEM intentionally empty
-	}, bridgegithub.Options{})
+	}, forge.Options{})
 	if err == nil {
 		t.Fatal("expected error for missing private key, got nil")
 	}
 }
 
 func TestNewCommenter_NoAuth(t *testing.T) {
-	_, err := bridgegithub.NewCommenter(bridgegithub.AuthConfig{}, bridgegithub.Options{})
+	_, err := newCommenterFrom(bridgegithub.AuthConfig{}, forge.Options{})
 	if err == nil {
 		t.Fatal("expected error for missing App config, got nil")
 	}
@@ -1483,10 +1484,10 @@ func TestNewCommenter_NoAuth(t *testing.T) {
 
 // Partial config: AppID set but no InstallationID. Must still error.
 func TestNewCommenter_AppMissingInstallationID(t *testing.T) {
-	_, err := bridgegithub.NewCommenter(bridgegithub.AuthConfig{
+	_, err := newCommenterFrom(bridgegithub.AuthConfig{
 		AppID:            12345,
 		AppPrivateKeyPEM: "-----BEGIN PRIVATE KEY-----\nfake\n-----END PRIVATE KEY-----",
-	}, bridgegithub.Options{})
+	}, forge.Options{})
 	if err == nil {
 		t.Fatal("expected error for missing installation ID, got nil")
 	}
@@ -1496,7 +1497,7 @@ func TestNewCommenter_AppMissingInstallationID(t *testing.T) {
 // the caller supplies Options (typically with a fetchcache attached) so
 // tests can assert that the cache is consulted for read-heavy lookups.
 // Otherwise identical to newCommenter — same mock-token endpoint setup.
-func newCommenterWithOptions(t *testing.T, mux *http.ServeMux, opts bridgegithub.Options) *bridgegithub.Commenter {
+func newCommenterWithOptions(t *testing.T, mux *http.ServeMux, opts forge.Options) *forge.Commenter {
 	t.Helper()
 	serveAppIdentity(mux)
 	servePRWithoutHead(mux)
@@ -1510,7 +1511,7 @@ func newCommenterWithOptions(t *testing.T, mux *http.ServeMux, opts bridgegithub
 	})
 	srv := httptest.NewServer(mux)
 	t.Cleanup(srv.Close)
-	c, err := bridgegithub.NewCommenter(appAuth(t, srv.URL+"/"), opts)
+	c, err := newCommenterFrom(appAuth(t, srv.URL+"/"), opts)
 	if err != nil {
 		t.Fatalf("NewCommenter: %v", err)
 	}
@@ -1532,15 +1533,15 @@ func TestListPRFiles_CachesByHeadSHA(t *testing.T) {
 			{"filename": "apps/podinfo/release.yaml", "sha": "blob1", "status": "modified"},
 		})
 	})
-	c := newCommenterWithOptions(t, mux, bridgegithub.Options{Cache: fetchcache.NewLRU(16)})
+	c := newCommenterWithOptions(t, mux, forge.Options{Cache: fetchcache.NewLRU(16)})
 	ctx := context.Background()
 
 	for i := 0; i < 4; i++ {
-		files, err := c.ListPRFiles(ctx, "owner", "repo", 42, "headsha1")
+		files, err := c.ListPRFiles(ctx, "owner", "repo", forge.PRInfo{Number: 42, HeadSHA: "headsha1"})
 		if err != nil {
 			t.Fatalf("call %d: %v", i, err)
 		}
-		if len(files) != 1 || files[0].BlobSHA != "blob1" {
+		if len(files) != 1 || files[0].ContentRef != "blob1" {
 			t.Fatalf("call %d: files = %+v", i, files)
 		}
 	}
@@ -1549,7 +1550,7 @@ func TestListPRFiles_CachesByHeadSHA(t *testing.T) {
 	}
 
 	// A different head SHA is a distinct key → one more fetch.
-	if _, err := c.ListPRFiles(ctx, "owner", "repo", 42, "headsha2"); err != nil {
+	if _, err := c.ListPRFiles(ctx, "owner", "repo", forge.PRInfo{Number: 42, HeadSHA: "headsha2"}); err != nil {
 		t.Fatalf("new-head call: %v", err)
 	}
 	if apiCalls != 2 {
@@ -1559,7 +1560,7 @@ func TestListPRFiles_CachesByHeadSHA(t *testing.T) {
 	// Empty head SHA must NOT be served from (or written to) cache.
 	before := apiCalls
 	for i := 0; i < 2; i++ {
-		if _, err := c.ListPRFiles(ctx, "owner", "repo", 42, ""); err != nil {
+		if _, err := c.ListPRFiles(ctx, "owner", "repo", forge.PRInfo{Number: 42, HeadSHA: ""}); err != nil {
 			t.Fatalf("empty-head call %d: %v", i, err)
 		}
 	}
@@ -1578,9 +1579,9 @@ func TestListPRFiles_RenamedKeepsPreviousPath(t *testing.T) {
 			{"filename": "apps/new.yaml", "previous_filename": "apps/old.yaml", "sha": "blob1", "status": "renamed"},
 		})
 	})
-	c := newCommenterWithOptions(t, mux, bridgegithub.Options{Cache: fetchcache.NewLRU(16)})
+	c := newCommenterWithOptions(t, mux, forge.Options{Cache: fetchcache.NewLRU(16)})
 	for i := 0; i < 2; i++ { // second read is served from the cache
-		files, err := c.ListPRFiles(context.Background(), "owner", "repo", 42, "headsha1")
+		files, err := c.ListPRFiles(context.Background(), "owner", "repo", forge.PRInfo{Number: 42, HeadSHA: "headsha1"})
 		if err != nil {
 			t.Fatalf("call %d: %v", i, err)
 		}
@@ -1604,9 +1605,9 @@ func TestListPRFiles_RefetchesLegacyRenameEntry(t *testing.T) {
 	})
 	cache := fetchcache.NewLRU(16)
 	cache.Put(context.Background(), "pr-files:owner/repo/42/headsha1",
-		[]byte(`[{"Path":"apps/new.yaml","BlobSHA":"blob1","Status":"renamed"}]`), 0)
-	c := newCommenterWithOptions(t, mux, bridgegithub.Options{Cache: cache})
-	files, err := c.ListPRFiles(context.Background(), "owner", "repo", 42, "headsha1")
+		[]byte(`[{"Path":"apps/new.yaml","ContentRef":"blob1","Status":"renamed"}]`), 0)
+	c := newCommenterWithOptions(t, mux, forge.Options{Cache: cache})
+	files, err := c.ListPRFiles(context.Background(), "owner", "repo", forge.PRInfo{Number: 42, HeadSHA: "headsha1"})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -1634,7 +1635,7 @@ func TestBlobResourceIDs_CachesDerivedIDs(t *testing.T) {
 		})
 	})
 
-	c := newCommenterWithOptions(t, mux, bridgegithub.Options{
+	c := newCommenterWithOptions(t, mux, forge.Options{
 		Cache: fetchcache.NewLRU(64),
 		BlobResourceParser: func([]byte) []string {
 			parseCalls++
@@ -1644,7 +1645,7 @@ func TestBlobResourceIDs_CachesDerivedIDs(t *testing.T) {
 
 	ctx := context.Background()
 	for i := 0; i < 5; i++ {
-		ids, err := c.BlobResourceIDs(ctx, "owner", "repo", "abc123")
+		ids, err := c.FileResourceIDs(ctx, "owner", "repo", "abc123")
 		if err != nil {
 			t.Fatalf("call %d: %v", i, err)
 		}
@@ -1685,7 +1686,7 @@ func TestBaseFileResourceIDs(t *testing.T) {
 		})
 	})
 
-	c := newCommenterWithOptions(t, mux, bridgegithub.Options{
+	c := newCommenterWithOptions(t, mux, forge.Options{
 		Cache: fetchcache.NewLRU(64),
 		BlobResourceParser: func([]byte) []string {
 			parseCalls++
@@ -1728,8 +1729,8 @@ func TestBaseFileResourceIDs(t *testing.T) {
 // declared resources (which would drop every PR from inventory matching).
 func TestBlobResourceIDs_NoParserErrors(t *testing.T) {
 	mux := http.NewServeMux()
-	c := newCommenterWithOptions(t, mux, bridgegithub.Options{Cache: fetchcache.NewLRU(8)})
-	if _, err := c.BlobResourceIDs(context.Background(), "owner", "repo", "abc123"); err == nil {
+	c := newCommenterWithOptions(t, mux, forge.Options{Cache: fetchcache.NewLRU(8)})
+	if _, err := c.FileResourceIDs(context.Background(), "owner", "repo", "abc123"); err == nil {
 		t.Fatal("expected an error when no BlobResourceParser is configured")
 	}
 }
@@ -1793,7 +1794,7 @@ func TestFindPRsForCommit_CachesMergeWalk(t *testing.T) {
 	})
 
 	cache := fetchcache.NewLRU(64)
-	c := newCommenterWithOptions(t, mux, bridgegithub.Options{
+	c := newCommenterWithOptions(t, mux, forge.Options{
 		Cache:           cache,
 		ParentWalkDepth: 10,
 	})
@@ -1878,7 +1879,7 @@ func TestFindPRsForCommit_NoCacheRewalks(t *testing.T) {
 	})
 
 	// NO Cache option → falls back to Disabled.
-	c := newCommenterWithOptions(t, mux, bridgegithub.Options{
+	c := newCommenterWithOptions(t, mux, forge.Options{
 		ParentWalkDepth: 10,
 	})
 
@@ -1958,7 +1959,7 @@ func TestPostOrUpdateComment_LastCommentCacheSkipsListComments(t *testing.T) {
 		w.WriteHeader(http.StatusNoContent)
 	})
 
-	c := newCommenterWithOptions(t, mux, bridgegithub.Options{
+	c := newCommenterWithOptions(t, mux, forge.Options{
 		Cache: fetchcache.NewLRU(64),
 	})
 
@@ -2039,7 +2040,7 @@ func TestPostOrUpdateComment_DeleteCache404Tolerant(t *testing.T) {
 		}
 	})
 
-	c := newCommenterWithOptions(t, mux, bridgegithub.Options{
+	c := newCommenterWithOptions(t, mux, forge.Options{
 		Cache: fetchcache.NewLRU(64),
 	})
 	ctx := context.Background()
@@ -2102,7 +2103,7 @@ func TestPostOrUpdateComment_KeepHistoryBypassesLastCommentCache(t *testing.T) {
 		}
 	})
 
-	c := newCommenterWithOptions(t, mux, bridgegithub.Options{
+	c := newCommenterWithOptions(t, mux, forge.Options{
 		KeepCommentHistory: true,
 		Cache:              fetchcache.NewLRU(64),
 	})
@@ -2139,12 +2140,12 @@ func TestSetPRLabels(t *testing.T) {
 	}
 	cases := []struct {
 		name    string
-		outcome bridgegithub.Outcome
+		outcome forge.Outcome
 		want    []req
 	}{
 		{
 			name:    "success → add flux-success, remove flux-failed + flux-warning",
-			outcome: bridgegithub.OutcomeSuccess,
+			outcome: forge.OutcomeSuccess,
 			want: []req{
 				{Method: http.MethodPost, Path: "/api/v3/repos/owner/repo/issues/42/labels", Body: []string{"flux-success"}},
 				{Method: http.MethodDelete, Path: "/api/v3/repos/owner/repo/issues/42/labels/flux-failed"},
@@ -2153,7 +2154,7 @@ func TestSetPRLabels(t *testing.T) {
 		},
 		{
 			name:    "failure → add flux-failed, remove flux-success + flux-warning",
-			outcome: bridgegithub.OutcomeFailure,
+			outcome: forge.OutcomeFailure,
 			want: []req{
 				{Method: http.MethodPost, Path: "/api/v3/repos/owner/repo/issues/42/labels", Body: []string{"flux-failed"}},
 				{Method: http.MethodDelete, Path: "/api/v3/repos/owner/repo/issues/42/labels/flux-success"},
@@ -2162,7 +2163,7 @@ func TestSetPRLabels(t *testing.T) {
 		},
 		{
 			name:    "warning → add flux-warning, remove flux-success + flux-failed",
-			outcome: bridgegithub.OutcomeWarning,
+			outcome: forge.OutcomeWarning,
 			want: []req{
 				{Method: http.MethodPost, Path: "/api/v3/repos/owner/repo/issues/42/labels", Body: []string{"flux-warning"}},
 				{Method: http.MethodDelete, Path: "/api/v3/repos/owner/repo/issues/42/labels/flux-success"},
@@ -2171,7 +2172,7 @@ func TestSetPRLabels(t *testing.T) {
 		},
 		{
 			name:    "none → remove all three, no add",
-			outcome: bridgegithub.OutcomeNone,
+			outcome: forge.OutcomeNone,
 			want: []req{
 				{Method: http.MethodDelete, Path: "/api/v3/repos/owner/repo/issues/42/labels/flux-success"},
 				{Method: http.MethodDelete, Path: "/api/v3/repos/owner/repo/issues/42/labels/flux-failed"},
@@ -2253,8 +2254,8 @@ func TestSetPRLabels_CustomNames(t *testing.T) {
 		mu.Unlock()
 		w.WriteHeader(http.StatusOK)
 	})
-	cm := newCommenterWithOptions(t, mux, bridgegithub.Options{PRLabelSuccess: "deploy-ok", PRLabelFailure: "deploy-broken", PRLabelWarning: "deploy-pending"})
-	if err := cm.SetPRLabels(context.Background(), "owner", "repo", 42, "h1", bridgegithub.OutcomeFailure); err != nil {
+	cm := newCommenterWithOptions(t, mux, forge.Options{PRLabelSuccess: "deploy-ok", PRLabelFailure: "deploy-broken", PRLabelWarning: "deploy-pending"})
+	if err := cm.SetPRLabels(context.Background(), "owner", "repo", 42, "h1", forge.OutcomeFailure); err != nil {
 		t.Fatalf("SetPRLabels: %v", err)
 	}
 	want := map[string]bool{"POST deploy-broken": true, "DELETE deploy-ok": true, "DELETE deploy-pending": true}
@@ -2293,8 +2294,8 @@ func TestSetPRLabels_WarningEqualsFailed_NoSelfRemove(t *testing.T) {
 		w.WriteHeader(http.StatusOK)
 	})
 	// warning == failed == "flux-failed"
-	cm := newCommenterWithOptions(t, mux, bridgegithub.Options{PRLabelWarning: "flux-failed"})
-	if err := cm.SetPRLabels(context.Background(), "owner", "repo", 42, "h1", bridgegithub.OutcomeWarning); err != nil {
+	cm := newCommenterWithOptions(t, mux, forge.Options{PRLabelWarning: "flux-failed"})
+	if err := cm.SetPRLabels(context.Background(), "owner", "repo", 42, "h1", forge.OutcomeWarning); err != nil {
 		t.Fatalf("SetPRLabels: %v", err)
 	}
 	// Expect: POST flux-failed, DELETE flux-success. The failed label must NOT
@@ -2351,12 +2352,12 @@ func TestSetPRLabels_TransitionOnly(t *testing.T) {
 	// Wire a real LRU cache (default newCommenter uses Disabled). The
 	// labels endpoint is what we're verifying gets skipped on repeats —
 	// the cache is the mechanism.
-	c := newCommenterWithOptions(t, mux, bridgegithub.Options{Cache: fetchcache.NewLRU(64)})
+	c := newCommenterWithOptions(t, mux, forge.Options{Cache: fetchcache.NewLRU(64)})
 	ctx := context.Background()
 
 	// First call: success outcome → 1 POST (add success) + 2 DELETEs
 	// (remove failed + warning). Cache is empty, so this is a clean miss → API.
-	if err := c.SetPRLabels(ctx, "owner", "repo", 42, "h1", bridgegithub.OutcomeSuccess); err != nil {
+	if err := c.SetPRLabels(ctx, "owner", "repo", 42, "h1", forge.OutcomeSuccess); err != nil {
 		t.Fatalf("call 1: %v", err)
 	}
 	if postCalls != 1 || delCalls != 2 {
@@ -2366,7 +2367,7 @@ func TestSetPRLabels_TransitionOnly(t *testing.T) {
 	// Second call with the SAME outcome — must be a no-op. This is the
 	// load-bearing assertion: if the bridge re-issues the API ops on
 	// every reconcile, the user pays for it on every Flux event.
-	if err := c.SetPRLabels(ctx, "owner", "repo", 42, "h1", bridgegithub.OutcomeSuccess); err != nil {
+	if err := c.SetPRLabels(ctx, "owner", "repo", 42, "h1", forge.OutcomeSuccess); err != nil {
 		t.Fatalf("call 2: %v", err)
 	}
 	if postCalls != 1 || delCalls != 2 {
@@ -2375,7 +2376,7 @@ func TestSetPRLabels_TransitionOnly(t *testing.T) {
 
 	// Third call with a DIFFERENT outcome — cache mismatches, so the
 	// transition triggers the full reconciliation again (1 POST + 2 DELETEs).
-	if err := c.SetPRLabels(ctx, "owner", "repo", 42, "h1", bridgegithub.OutcomeFailure); err != nil {
+	if err := c.SetPRLabels(ctx, "owner", "repo", 42, "h1", forge.OutcomeFailure); err != nil {
 		t.Fatalf("call 3: %v", err)
 	}
 	if postCalls != 2 || delCalls != 4 {
@@ -2383,7 +2384,7 @@ func TestSetPRLabels_TransitionOnly(t *testing.T) {
 	}
 
 	// Fourth call: failure again — cached, no API.
-	if err := c.SetPRLabels(ctx, "owner", "repo", 42, "h1", bridgegithub.OutcomeFailure); err != nil {
+	if err := c.SetPRLabels(ctx, "owner", "repo", 42, "h1", forge.OutcomeFailure); err != nil {
 		t.Fatalf("call 4: %v", err)
 	}
 	if postCalls != 2 || delCalls != 4 {
@@ -2422,24 +2423,24 @@ func TestSetPRLabels_DoesNotCacheOnPartialFailure(t *testing.T) {
 		}
 	})
 
-	c := newCommenterWithOptions(t, mux, bridgegithub.Options{Cache: fetchcache.NewLRU(64)})
+	c := newCommenterWithOptions(t, mux, forge.Options{Cache: fetchcache.NewLRU(64)})
 	ctx := context.Background()
 
 	// First two calls error. The cache must remain empty across them.
 	for i := 1; i <= 2; i++ {
-		if err := c.SetPRLabels(ctx, "owner", "repo", 42, "h1", bridgegithub.OutcomeSuccess); err == nil {
+		if err := c.SetPRLabels(ctx, "owner", "repo", 42, "h1", forge.OutcomeSuccess); err == nil {
 			t.Fatalf("call %d: expected error from 500, got nil", i)
 		}
 	}
 	// Third call succeeds (POST returns 200) — cache populates.
-	if err := c.SetPRLabels(ctx, "owner", "repo", 42, "h1", bridgegithub.OutcomeSuccess); err != nil {
+	if err := c.SetPRLabels(ctx, "owner", "repo", 42, "h1", forge.OutcomeSuccess); err != nil {
 		t.Fatalf("call 3: %v", err)
 	}
 	if postCalls != 3 {
 		t.Fatalf("expected 3 POST attempts (cache must NOT short-circuit on prior failures); got %d", postCalls)
 	}
 	// Fourth call is the steady-state cache hit.
-	if err := c.SetPRLabels(ctx, "owner", "repo", 42, "h1", bridgegithub.OutcomeSuccess); err != nil {
+	if err := c.SetPRLabels(ctx, "owner", "repo", 42, "h1", forge.OutcomeSuccess); err != nil {
 		t.Fatalf("call 4: %v", err)
 	}
 	if postCalls != 3 {
@@ -2476,32 +2477,32 @@ func TestSetPRLabels_PartialTransitionInvalidatesPriorOutcome(t *testing.T) {
 		}
 		w.WriteHeader(http.StatusOK)
 	})
-	c := newCommenterWithOptions(t, mux, bridgegithub.Options{Cache: fetchcache.NewLRU(64)})
+	c := newCommenterWithOptions(t, mux, forge.Options{Cache: fetchcache.NewLRU(64)})
 	ctx := context.Background()
 
-	if err := c.SetPRLabels(ctx, "owner", "repo", 42, "h1", bridgegithub.OutcomeSuccess); err != nil {
+	if err := c.SetPRLabels(ctx, "owner", "repo", 42, "h1", forge.OutcomeSuccess); err != nil {
 		t.Fatalf("seed success: %v", err)
 	}
 	mu.Lock()
 	failDel = true
 	mu.Unlock()
 	// flux-failed is added, removing flux-success fails.
-	if err := c.SetPRLabels(ctx, "owner", "repo", 42, "h1", bridgegithub.OutcomeFailure); err == nil {
+	if err := c.SetPRLabels(ctx, "owner", "repo", 42, "h1", forge.OutcomeFailure); err == nil {
 		t.Fatal("failure transition with a failing DELETE must return an error")
 	}
 	mu.Lock()
 	failDel, ops = false, nil
 	mu.Unlock()
 
-	if err := c.SetPRLabels(ctx, "owner", "repo", 42, "h1", bridgegithub.OutcomeSuccess); err != nil {
+	if err := c.SetPRLabels(ctx, "owner", "repo", 42, "h1", forge.OutcomeSuccess); err != nil {
 		t.Fatalf("back to success: %v", err)
 	}
 	mu.Lock()
 	defer mu.Unlock()
 	got := strings.Join(ops, "; ")
-	if !strings.Contains(got, "add "+bridgegithub.DefaultPRLabelSuccess) || !strings.Contains(got, "remove "+bridgegithub.DefaultPRLabelFailure) {
+	if !strings.Contains(got, "add "+forge.DefaultPRLabelSuccess) || !strings.Contains(got, "remove "+forge.DefaultPRLabelFailure) {
 		t.Fatalf("success after a partial failure transition must reconcile (add %s, remove %s); got [%s]",
-			bridgegithub.DefaultPRLabelSuccess, bridgegithub.DefaultPRLabelFailure, got)
+			forge.DefaultPRLabelSuccess, forge.DefaultPRLabelFailure, got)
 	}
 }
 
@@ -2531,12 +2532,12 @@ func TestSetPRLabels_RenamedLabelReappliesAtSameHead(t *testing.T) {
 	shared := fetchcache.NewLRU(64) // stands for Redis across a restart
 	ctx := context.Background()
 
-	before := newCommenterWithOptions(t, labelsMux(), bridgegithub.Options{Cache: shared})
-	if err := before.SetPRLabels(ctx, "owner", "repo", 42, "h1", bridgegithub.OutcomeSuccess); err != nil {
+	before := newCommenterWithOptions(t, labelsMux(), forge.Options{Cache: shared})
+	if err := before.SetPRLabels(ctx, "owner", "repo", 42, "h1", forge.OutcomeSuccess); err != nil {
 		t.Fatalf("before rename: %v", err)
 	}
-	after := newCommenterWithOptions(t, labelsMux(), bridgegithub.Options{Cache: shared, PRLabelSuccess: "deploy-ok"})
-	if err := after.SetPRLabels(ctx, "owner", "repo", 42, "h1", bridgegithub.OutcomeSuccess); err != nil {
+	after := newCommenterWithOptions(t, labelsMux(), forge.Options{Cache: shared, PRLabelSuccess: "deploy-ok"})
+	if err := after.SetPRLabels(ctx, "owner", "repo", 42, "h1", forge.OutcomeSuccess); err != nil {
 		t.Fatalf("after rename: %v", err)
 	}
 	mu.Lock()
@@ -2583,26 +2584,26 @@ func TestSetPRLabels_RenameRemovesRetiredLabel(t *testing.T) {
 	shared := fetchcache.NewLRU(64) // stands for Redis across a restart
 	ctx := context.Background()
 
-	before := newCommenterWithOptions(t, labelOpsMux(&mu, &ops, nil), bridgegithub.Options{Cache: shared})
-	if err := before.SetPRLabels(ctx, "owner", "repo", 42, "h1", bridgegithub.OutcomeSuccess); err != nil {
+	before := newCommenterWithOptions(t, labelOpsMux(&mu, &ops, nil), forge.Options{Cache: shared})
+	if err := before.SetPRLabels(ctx, "owner", "repo", 42, "h1", forge.OutcomeSuccess); err != nil {
 		t.Fatalf("before rename: %v", err)
 	}
 	mu.Lock()
 	ops = nil
 	mu.Unlock()
 
-	after := newCommenterWithOptions(t, labelOpsMux(&mu, &ops, nil), bridgegithub.Options{Cache: shared, PRLabelSuccess: "deploy-ok"})
-	if err := after.SetPRLabels(ctx, "owner", "repo", 42, "h2", bridgegithub.OutcomeFailure); err != nil {
+	after := newCommenterWithOptions(t, labelOpsMux(&mu, &ops, nil), forge.Options{Cache: shared, PRLabelSuccess: "deploy-ok"})
+	if err := after.SetPRLabels(ctx, "owner", "repo", 42, "h2", forge.OutcomeFailure); err != nil {
 		t.Fatalf("after rename: %v", err)
 	}
 	mu.Lock()
 	defer mu.Unlock()
 	got := strings.Join(ops, "; ")
-	if !strings.Contains(got, "remove "+bridgegithub.DefaultPRLabelSuccess) {
+	if !strings.Contains(got, "remove "+forge.DefaultPRLabelSuccess) {
 		t.Fatalf("a failure after renaming the success label must remove the old %s; got [%s]",
-			bridgegithub.DefaultPRLabelSuccess, got)
+			forge.DefaultPRLabelSuccess, got)
 	}
-	if !strings.Contains(got, "add "+bridgegithub.DefaultPRLabelFailure) || !strings.Contains(got, "remove deploy-ok") {
+	if !strings.Contains(got, "add "+forge.DefaultPRLabelFailure) || !strings.Contains(got, "remove deploy-ok") {
 		t.Fatalf("the failure reconcile itself must still run; got [%s]", got)
 	}
 }
@@ -2618,25 +2619,25 @@ func TestSetPRLabels_RenameKeepsLabelsTheBridgeDidNotApply(t *testing.T) {
 	shared := fetchcache.NewLRU(64)
 	ctx := context.Background()
 
-	before := newCommenterWithOptions(t, labelOpsMux(&mu, &ops, nil), bridgegithub.Options{Cache: shared})
-	if err := before.SetPRLabels(ctx, "owner", "repo", 42, "h1", bridgegithub.OutcomeSuccess); err != nil {
+	before := newCommenterWithOptions(t, labelOpsMux(&mu, &ops, nil), forge.Options{Cache: shared})
+	if err := before.SetPRLabels(ctx, "owner", "repo", 42, "h1", forge.OutcomeSuccess); err != nil {
 		t.Fatalf("before rename: %v", err)
 	}
 	mu.Lock()
 	ops = nil
 	mu.Unlock()
 
-	after := newCommenterWithOptions(t, labelOpsMux(&mu, &ops, nil), bridgegithub.Options{Cache: shared, PRLabelFailure: "deploy-broken"})
-	if err := after.SetPRLabels(ctx, "owner", "repo", 42, "h1", bridgegithub.OutcomeSuccess); err != nil {
+	after := newCommenterWithOptions(t, labelOpsMux(&mu, &ops, nil), forge.Options{Cache: shared, PRLabelFailure: "deploy-broken"})
+	if err := after.SetPRLabels(ctx, "owner", "repo", 42, "h1", forge.OutcomeSuccess); err != nil {
 		t.Fatalf("after rename: %v", err)
 	}
 	mu.Lock()
 	defer mu.Unlock()
 	got := strings.Join(ops, "; ")
-	if strings.Contains(got, "remove "+bridgegithub.DefaultPRLabelFailure) {
+	if strings.Contains(got, "remove "+forge.DefaultPRLabelFailure) {
 		t.Fatalf("the old failure name was never applied by the recorded outcome and must stay; got [%s]", got)
 	}
-	if strings.Contains(got, "remove "+bridgegithub.DefaultPRLabelSuccess) {
+	if strings.Contains(got, "remove "+forge.DefaultPRLabelSuccess) {
 		t.Fatalf("the success name is still configured and must not be removed; got [%s]", got)
 	}
 }
@@ -2651,29 +2652,29 @@ func TestSetPRLabels_RetiredLabelRemovalRetries(t *testing.T) {
 	shared := fetchcache.NewLRU(64)
 	ctx := context.Background()
 
-	before := newCommenterWithOptions(t, labelOpsMux(&mu, &ops, nil), bridgegithub.Options{Cache: shared})
-	if err := before.SetPRLabels(ctx, "owner", "repo", 42, "h1", bridgegithub.OutcomeSuccess); err != nil {
+	before := newCommenterWithOptions(t, labelOpsMux(&mu, &ops, nil), forge.Options{Cache: shared})
+	if err := before.SetPRLabels(ctx, "owner", "repo", 42, "h1", forge.OutcomeSuccess); err != nil {
 		t.Fatalf("before rename: %v", err)
 	}
 
-	failing := newCommenterWithOptions(t, labelOpsMux(&mu, &ops, map[string]bool{bridgegithub.DefaultPRLabelSuccess: true}),
-		bridgegithub.Options{Cache: shared, PRLabelSuccess: "deploy-ok"})
-	if err := failing.SetPRLabels(ctx, "owner", "repo", 42, "h1", bridgegithub.OutcomeSuccess); err == nil {
+	failing := newCommenterWithOptions(t, labelOpsMux(&mu, &ops, map[string]bool{forge.DefaultPRLabelSuccess: true}),
+		forge.Options{Cache: shared, PRLabelSuccess: "deploy-ok"})
+	if err := failing.SetPRLabels(ctx, "owner", "repo", 42, "h1", forge.OutcomeSuccess); err == nil {
 		t.Fatal("a failing removal of the retired label must return an error")
 	}
 	mu.Lock()
 	ops = nil
 	mu.Unlock()
 
-	retry := newCommenterWithOptions(t, labelOpsMux(&mu, &ops, nil), bridgegithub.Options{Cache: shared, PRLabelSuccess: "deploy-ok"})
-	if err := retry.SetPRLabels(ctx, "owner", "repo", 42, "h1", bridgegithub.OutcomeSuccess); err != nil {
+	retry := newCommenterWithOptions(t, labelOpsMux(&mu, &ops, nil), forge.Options{Cache: shared, PRLabelSuccess: "deploy-ok"})
+	if err := retry.SetPRLabels(ctx, "owner", "repo", 42, "h1", forge.OutcomeSuccess); err != nil {
 		t.Fatalf("retry: %v", err)
 	}
 	mu.Lock()
 	defer mu.Unlock()
 	got := strings.Join(ops, "; ")
-	if !strings.Contains(got, "remove "+bridgegithub.DefaultPRLabelSuccess) || !strings.Contains(got, "add deploy-ok") {
-		t.Fatalf("the retry must remove the retired %s and add deploy-ok; got [%s]", bridgegithub.DefaultPRLabelSuccess, got)
+	if !strings.Contains(got, "remove "+forge.DefaultPRLabelSuccess) || !strings.Contains(got, "add deploy-ok") {
+		t.Fatalf("the retry must remove the retired %s and add deploy-ok; got [%s]", forge.DefaultPRLabelSuccess, got)
 	}
 }
 
@@ -2694,7 +2695,7 @@ func TestSetPRLabels_RemoveLabelNotFoundIsSwallowed(t *testing.T) {
 		}
 	})
 	c := newCommenter(t, mux)
-	if err := c.SetPRLabels(context.Background(), "owner", "repo", 42, "h1", bridgegithub.OutcomeSuccess); err != nil {
+	if err := c.SetPRLabels(context.Background(), "owner", "repo", 42, "h1", forge.OutcomeSuccess); err != nil {
 		t.Fatalf("SetPRLabels must swallow 404 on remove; got %v", err)
 	}
 }
@@ -2758,7 +2759,7 @@ func TestPostOrUpdateComment_CreateBeforeDelete(t *testing.T) {
 		}
 	})
 
-	c := newCommenterWithOptions(t, mux, bridgegithub.Options{Cache: fetchcache.NewLRU(64)})
+	c := newCommenterWithOptions(t, mux, forge.Options{Cache: fetchcache.NewLRU(64)})
 	ctx := context.Background()
 
 	if err := c.PostOrUpdateComment(ctx, "owner", "repo", "apps", "api", 42, "body 1"); err != nil {
@@ -2853,7 +2854,7 @@ func TestPostOrUpdateComment_DeleteFailureForcesSweep(t *testing.T) {
 		}
 	})
 
-	c := newCommenterWithOptions(t, mux, bridgegithub.Options{Cache: fetchcache.NewLRU(64)})
+	c := newCommenterWithOptions(t, mux, forge.Options{Cache: fetchcache.NewLRU(64)})
 	ctx := context.Background()
 
 	if err := c.PostOrUpdateComment(ctx, "owner", "repo", "apps", "api", 42, "body 1"); err != nil {
@@ -2927,7 +2928,7 @@ func TestPostOrUpdateComment_SlowPathDeleteFailureTolerated(t *testing.T) {
 		}
 	})
 
-	c := newCommenterWithOptions(t, mux, bridgegithub.Options{Cache: fetchcache.NewLRU(64)})
+	c := newCommenterWithOptions(t, mux, forge.Options{Cache: fetchcache.NewLRU(64)})
 	ctx := context.Background()
 
 	mu.Lock()
@@ -2989,7 +2990,7 @@ func TestPostOrUpdateCommentKeyed_ColdCacheHonorsEmbeddedKey(t *testing.T) {
 		}
 	})
 
-	c := newCommenterWithOptions(t, mux, bridgegithub.Options{Cache: fetchcache.NewLRU(64)})
+	c := newCommenterWithOptions(t, mux, forge.Options{Cache: fetchcache.NewLRU(64)})
 	ctx := context.Background()
 
 	// Cold cache, same stability key, different prose → keep the comment.
@@ -3034,15 +3035,15 @@ func TestSetPRLabels_NewHeadReassertsAfterManualRemoval(t *testing.T) {
 		w.WriteHeader(http.StatusNotFound) // removes: label wasn't present — fine
 	})
 
-	c := newCommenterWithOptions(t, mux, bridgegithub.Options{Cache: fetchcache.NewLRU(64)})
+	c := newCommenterWithOptions(t, mux, forge.Options{Cache: fetchcache.NewLRU(64)})
 	ctx := context.Background()
 
-	if err := c.SetPRLabels(ctx, "owner", "repo", 42, "head-1", bridgegithub.OutcomeSuccess); err != nil {
+	if err := c.SetPRLabels(ctx, "owner", "repo", 42, "head-1", forge.OutcomeSuccess); err != nil {
 		t.Fatalf("first: %v", err)
 	}
 	// Same head, same outcome: cached no-op — a reviewer's manual removal
 	// stands for this head.
-	if err := c.SetPRLabels(ctx, "owner", "repo", 42, "head-1", bridgegithub.OutcomeSuccess); err != nil {
+	if err := c.SetPRLabels(ctx, "owner", "repo", 42, "head-1", forge.OutcomeSuccess); err != nil {
 		t.Fatalf("second: %v", err)
 	}
 	if n := atomic.LoadInt32(&addCalls); n != 1 {
@@ -3050,10 +3051,20 @@ func TestSetPRLabels_NewHeadReassertsAfterManualRemoval(t *testing.T) {
 	}
 	// New commit: the cache misses and the labels are re-asserted even though
 	// the aggregate outcome is unchanged.
-	if err := c.SetPRLabels(ctx, "owner", "repo", 42, "head-2", bridgegithub.OutcomeSuccess); err != nil {
+	if err := c.SetPRLabels(ctx, "owner", "repo", 42, "head-2", forge.OutcomeSuccess); err != nil {
 		t.Fatalf("new head: %v", err)
 	}
 	if n := atomic.LoadInt32(&addCalls); n != 2 {
 		t.Fatalf("new head must re-assert labels; add calls = %d, want 2", n)
 	}
+}
+
+// newCommenterFrom builds the shared commenter on a GitHub driver, as
+// main.go does.
+func newCommenterFrom(cfg bridgegithub.AuthConfig, opts forge.Options) (*forge.Commenter, error) {
+	d, err := bridgegithub.New(cfg)
+	if err != nil {
+		return nil, err
+	}
+	return forge.NewCommenter(d, opts), nil
 }

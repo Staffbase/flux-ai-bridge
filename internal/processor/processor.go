@@ -38,7 +38,7 @@ import (
 	eventv1 "github.com/fluxcd/pkg/apis/event/v1beta1"
 	"github.com/staffbase/flux-ai-bridge/internal/config"
 	"github.com/staffbase/flux-ai-bridge/internal/dedupe"
-	bridgegithub "github.com/staffbase/flux-ai-bridge/internal/github"
+	"github.com/staffbase/flux-ai-bridge/internal/forge"
 	"github.com/staffbase/flux-ai-bridge/internal/lifecycle"
 	"github.com/staffbase/flux-ai-bridge/internal/llm"
 	"github.com/staffbase/flux-ai-bridge/internal/markdown"
@@ -67,21 +67,21 @@ type MCPClient interface {
 }
 
 type Commenter interface {
-	FindPRsForCommit(ctx context.Context, owner, repo, sha string) ([]bridgegithub.PRInfo, error)
-	// ListPRFiles returns a PR's changed files. headSHA (the PR's head
-	// commit) keys the cache: the file set is immutable per head, so passing
-	// it lets the commenter serve repeat calls without a GitHub round-trip.
-	ListPRFiles(ctx context.Context, owner, repo string, prNumber int, headSHA string) ([]bridgegithub.PRFile, error)
-	// BlobResourceIDs returns the inventory IDs (`<ns>_<name>_<group>_<Kind>`)
-	// of the Kubernetes resources DECLARED in a PR file blob. The commenter
-	// fetches the blob, parses it with the injected ResourceIDsFromYAML, and
+	FindPRsForCommit(ctx context.Context, owner, repo, sha string) ([]forge.PRInfo, error)
+	// ListPRFiles returns a PR's changed files. The PR's head commit keys the
+	// cache: the file set is immutable per head, so the commenter serves
+	// repeat calls without a forge round-trip.
+	ListPRFiles(ctx context.Context, owner, repo string, pr forge.PRInfo) ([]forge.PRFile, error)
+	// FileResourceIDs returns the inventory IDs (`<ns>_<name>_<group>_<Kind>`)
+	// of the Kubernetes resources DECLARED in the PR file a PRFile.ContentRef
+	// names. The commenter fetches the content, parses it with the injected ResourceIDsFromYAML, and
 	// caches the resulting IDs — never the raw manifest bytes — so Redis holds
 	// only resource coordinates, not (potentially sensitive) file contents.
-	BlobResourceIDs(ctx context.Context, owner, repo, sha string) ([]string, error)
+	FileResourceIDs(ctx context.Context, owner, repo, ref string) ([]string, error)
 	// BaseFileResourceIDs returns the inventory IDs a file declares at ref (a
 	// PR's base commit) — its state BEFORE the PR. Diffed against the head-blob
 	// IDs to detect an in-place resource removal (a manifest commented out, or a
-	// YAML doc deleted while the file persists) that BlobResourceIDs over the
+	// YAML doc deleted while the file persists) that FileResourceIDs over the
 	// head blob can't see.
 	BaseFileResourceIDs(ctx context.Context, owner, repo, path, ref string) ([]string, error)
 	PostOrUpdateComment(ctx context.Context, owner, repo, kustomizationNamespace, kustomizationName string, prNumber int, body string) error
@@ -91,7 +91,7 @@ type Commenter interface {
 	// recorded (cache-guarded; no-op + no API call when none is known). Used to
 	// clear a stale comment when posting is suppressed on a now-healthy PR.
 	RemoveComment(ctx context.Context, owner, repo, kustomizationNamespace, kustomizationName string, prNumber int) error
-	SetPRLabels(ctx context.Context, owner, repo string, prNumber int, headSHA string, outcome bridgegithub.Outcome) error
+	SetPRLabels(ctx context.Context, owner, repo string, prNumber int, headSHA string, outcome forge.Outcome) error
 	// LivePRHead reads the PR's current head SHA from GitHub, uncached (empty
 	// when GitHub returns none). The PR lookup is cached and can lag a push.
 	LivePRHead(ctx context.Context, owner, repo string, prNumber int) (string, error)
@@ -377,12 +377,12 @@ func (p *Processor) Process(ctx context.Context, event eventv1.Event, sha string
 	// their current head (or past the DedupePRReEvalTTL floor, which re-admits
 	// them so runtime drift on a static PR is still caught). If none survive,
 	// we skip the readiness poll + LLM entirely.
-	var toPost []bridgegithub.PRInfo
-	var marked []bridgegithub.PRInfo
+	var toPost []forge.PRInfo
+	var marked []forge.PRInfo
 	// piggyback collects PRs whose re-eval budget is spent: they never trigger
 	// an analysis, but when a sibling PR does, the already-built body is
 	// delivered to them too (see the DEDUPE_PR_REEVAL_MAX branch below).
-	var piggyback []bridgegithub.PRInfo
+	var piggyback []forge.PRInfo
 	// wasReEval marks analysis-triggering admissions that are TTL re-evals of
 	// an already-analysed head — the only ones the re-eval budget meters, and
 	// only when their analysis concludes failed/warning.
@@ -435,7 +435,7 @@ func (p *Processor) Process(ctx context.Context, event eventv1.Event, sha string
 		// set stays (we don't add to `marked`), so it expires after the floor
 		// and the next event re-checks → re-skips while the head stays green.
 		if p.cfg.DedupeReEvalFailedOnly && p.cfg.DedupePRReEvalTTL > 0 &&
-			outcomeSeen && lastOutcome == string(bridgegithub.OutcomeSuccess) {
+			outcomeSeen && lastOutcome == string(forge.OutcomeSuccess) {
 			p.logger.Info("re-eval skipped: PR-head previously healthy, frozen until a new commit (DEDUPE_REEVAL_FAILED_ONLY)",
 				"owner", owner, "repo", repo, "pr", pr.Number, "head_sha", pr.HeadSHA)
 			metrics.PRsSkipped.WithLabelValues("reeval_skipped_healthy").Inc()
@@ -548,11 +548,11 @@ func (p *Processor) Process(ctx context.Context, event eventv1.Event, sha string
 	// exists its re-evals keep re-checking (see selfRemovalExpected) instead of
 	// freezing the head green.
 	if teardownFailure(reconcileFailedMsg, reconcileWaitingMsg) {
-		parent, removing, serr := p.selfRemovalExpected(ctx, owner, repo, event, kspec, append(append([]bridgegithub.PRInfo{}, toPost...), piggyback...))
+		parent, removing, serr := p.selfRemovalExpected(ctx, owner, repo, event, kspec, append(append([]forge.PRInfo{}, toPost...), piggyback...))
 		if serr != nil {
 			// Only a rate limit gets here: cool the admission marks down like
 			// delivery does, so the next event doesn't hit GitHub again at once.
-			rateLimitCooldown = bridgegithub.RateLimitCooldown(serr)
+			rateLimitCooldown = forge.RateLimitCooldown(serr)
 			return fmt.Errorf("self-removal check: %w", serr)
 		}
 		if len(removing) > 0 {
@@ -564,7 +564,7 @@ func (p *Processor) Process(ctx context.Context, event eventv1.Event, sha string
 			rateLimitCooldown, err = p.deliver(ctx, prDelivery{
 				owner: owner, repo: repo,
 				ns: event.InvolvedObject.Namespace, name: event.InvolvedObject.Name,
-				body: body, stabilityKey: body, outcome: bridgegithub.OutcomeSuccess,
+				body: body, stabilityKey: body, outcome: forge.OutcomeSuccess,
 				record: outcomeRecordSelfRemoval, retireScope: true, suppress: !p.cfg.CommentOnSuccess, wasReEval: wasReEval,
 			}, append(onlyPRs(toPost, removing), onlyPRs(piggyback, removing)...), keepMark)
 			if err != nil {
@@ -758,7 +758,7 @@ func (p *Processor) Process(ctx context.Context, event eventv1.Event, sha string
 	// defer like the revision-applied gate, and let the newer revision's own
 	// event report. Only a green verdict needs the check — a failure seen in
 	// the cluster is real whichever revision caused it.
-	if outcome == bridgegithub.OutcomeSuccess {
+	if outcome == forge.OutcomeSuccess {
 		moved, rerr := p.revisionMovedOn(ctx, event, kspec, sha)
 		if rerr != nil {
 			return fmt.Errorf("revalidate applied revision: %w", rerr)
@@ -785,7 +785,7 @@ func (p *Processor) Process(ctx context.Context, event eventv1.Event, sha string
 	// COMMENT_ON_SUCCESS is off. Computed up front so a suppressed healthy event
 	// also skips the LLM + body build entirely (a cost win on top of
 	// LLM_SKIP_ON_HEALTHY). Labels still reconcile per PR below.
-	suppress := outcome == bridgegithub.OutcomeSuccess && !p.cfg.CommentOnSuccess
+	suppress := outcome == forge.OutcomeSuccess && !p.cfg.CommentOnSuccess
 
 	// Build the comment body ONCE — it reflects the whole Kustomization's status
 	// and is identical for every PR that touched this Kustomization. Skipped
@@ -811,7 +811,7 @@ func (p *Processor) Process(ctx context.Context, event eventv1.Event, sha string
 		// the loop exactly like any other non-success outcome, not just
 		// change the comment text after the fact.
 		useLLM := p.analyzer != nil
-		if useLLM && p.cfg.LLMSkipOnHealthy && outcome == bridgegithub.OutcomeSuccess {
+		if useLLM && p.cfg.LLMSkipOnHealthy && outcome == forge.OutcomeSuccess {
 			useLLM = false
 			p.logger.Info("LLM call skipped: all inventory + pods Current and settled",
 				"inventory", len(resourceStatuses), "pods", len(podStatuses))
@@ -950,7 +950,7 @@ func (p *Processor) Process(ctx context.Context, event eventv1.Event, sha string
 				// comply, post what we got (an imperfect analysis beats none)
 				// and leave a WARN trail. A rollout still in progress is exempt:
 				// the SKILL tells the model to omit both sections there.
-				if llmRest != "" && outcome != bridgegithub.OutcomeSuccess && !inProgress && llmMissingFailureSections(llmRest) {
+				if llmRest != "" && outcome != forge.OutcomeSuccess && !inProgress && llmMissingFailureSections(llmRest) {
 					p.logger.Warn("llm reply missing required failure sections; retrying once",
 						"provider", p.cfg.LLMProvider, "name", event.InvolvedObject.Name)
 					retryPayload := userPayload + "\n\n## Correction required\n" +
@@ -1004,7 +1004,7 @@ func (p *Processor) Process(ctx context.Context, event eventv1.Event, sha string
 		body: analysis, stabilityKey: stabilityKey, outcome: outcome,
 		suppress: suppress, commentCurrent: commentCurrent, wasReEval: wasReEval,
 		llmDegraded: llmDegraded, resources: len(resourceStatuses),
-	}, append(append([]bridgegithub.PRInfo{}, toPost...), piggyback...), keepMark)
+	}, append(append([]forge.PRInfo{}, toPost...), piggyback...), keepMark)
 	rateLimitCooldown = max(rateLimitCooldown, cooldown)
 	return err
 }
@@ -1016,7 +1016,7 @@ type prDelivery struct {
 	ns, name     string // the Kustomization scope
 	body         string
 	stabilityKey string
-	outcome      bridgegithub.Outcome
+	outcome      forge.Outcome
 	// suppress: healthy with COMMENT_ON_SUCCESS=false — clear any stale
 	// comment instead of posting.
 	suppress bool
@@ -1043,7 +1043,7 @@ type prDelivery struct {
 // labels were delivered. On an error, or with a nil error when a label write
 // hit one, the returned cooldown is non-zero for a GitHub rate limit, which
 // the caller's admission rollback uses (see keepMark in Process).
-func (p *Processor) deliver(ctx context.Context, d prDelivery, prs []bridgegithub.PRInfo, keepMark map[int]bool) (time.Duration, error) {
+func (p *Processor) deliver(ctx context.Context, d prDelivery, prs []forge.PRInfo, keepMark map[int]bool) (time.Duration, error) {
 	ctx, cancelDelivery := deliveryContext(ctx)
 	defer cancelDelivery()
 	owner, repo := d.owner, d.repo
@@ -1075,7 +1075,7 @@ func (p *Processor) deliver(ctx context.Context, d prDelivery, prs []bridgegithu
 			// stale comment from an earlier failing run (cache-guarded → a
 			// healthy-from-start PR pays no GitHub call).
 			if err := p.commenter.RemoveComment(ctx, owner, repo, d.ns, d.name, pr.Number); err != nil {
-				return max(labelCooldown, bridgegithub.RateLimitCooldown(err)), fmt.Errorf("remove stale pr comment: %w", err)
+				return max(labelCooldown, forge.RateLimitCooldown(err)), fmt.Errorf("remove stale pr comment: %w", err)
 			}
 			p.logger.Info("healthy outcome; comment suppressed (COMMENT_ON_SUCCESS=false)",
 				"owner", owner, "repo", repo, "pr", pr.Number,
@@ -1093,7 +1093,7 @@ func (p *Processor) deliver(ctx context.Context, d prDelivery, prs []bridgegithu
 				// any other error, which the deferred rollback releases); see
 				// the keepMark docstring. An earlier PR's rate-limited label
 				// write keeps its cooldown whatever this error is.
-				return max(labelCooldown, bridgegithub.RateLimitCooldown(err)), fmt.Errorf("post pr comment: %w", err)
+				return max(labelCooldown, forge.RateLimitCooldown(err)), fmt.Errorf("post pr comment: %w", err)
 			}
 			p.logger.Info("delivered PR comment", "owner", owner, "repo", repo, "pr", pr.Number,
 				"kustomization", scope,
@@ -1111,7 +1111,7 @@ func (p *Processor) deliver(ctx context.Context, d prDelivery, prs []bridgegithu
 			// commit; instead the mark rolls back, so the next event retries —
 			// the comment is current then, so only the label is redone. A rate
 			// limit cools the mark down instead, like a failed comment post.
-			labelCooldown = max(labelCooldown, bridgegithub.RateLimitCooldown(err))
+			labelCooldown = max(labelCooldown, forge.RateLimitCooldown(err))
 			continue
 		}
 		if d.retireScope && p.cfg.PRLabelEnabled {
@@ -1151,7 +1151,7 @@ func (p *Processor) deliver(ctx context.Context, d prDelivery, prs []bridgegithu
 		// PR attributed at this head, whatever the re-eval knobs.
 		if d.record == outcomeRecordSelfRemoval || (p.cfg.DedupePRReEvalTTL > 0 && (p.cfg.DedupeReEvalFailedOnly || p.cfg.DedupePRReEvalMax > 0)) {
 			recorded := cmp.Or(d.record, string(d.outcome))
-			if d.llmDegraded && d.outcome == bridgegithub.OutcomeSuccess {
+			if d.llmDegraded && d.outcome == forge.OutcomeSuccess {
 				// Recorded as success, the failed-only gate would freeze the
 				// head before the next re-eval reaches the degraded stability
 				// key, so "LLM analysis unavailable" would stay until a new
@@ -1164,7 +1164,7 @@ func (p *Processor) deliver(ctx context.Context, d prDelivery, prs []bridgegithu
 		// that concluded failed/warning: a healthy re-eval is the recovery the
 		// re-eval exists to catch (and flips the head back to cost-free
 		// failed-only skips), so it never burns budget.
-		if d.wasReEval[pr.Number] && d.outcome != bridgegithub.OutcomeSuccess && p.cfg.DedupePRReEvalMax > 0 {
+		if d.wasReEval[pr.Number] && d.outcome != forge.OutcomeSuccess && p.cfg.DedupePRReEvalMax > 0 {
 			p.dedupe.IncrPRReEval(d.ns, d.name, pr.Number, pr.AdmissionKey(), p.reEvalRecordTTL())
 		}
 	}
@@ -1245,7 +1245,7 @@ const outcomeRecordSelfRemoval = "success-self-removal"
 // disabled.
 func (p *Processor) outcomeRecordTTL(outcome string) time.Duration {
 	switch outcome {
-	case string(bridgegithub.OutcomeSuccess):
+	case string(forge.OutcomeSuccess):
 		floor := max(p.cfg.DedupePRReEvalTTL, 0)
 		return floor + max(labelStateTTL, floor)
 	case outcomeRecordSelfRemoval:
@@ -1317,7 +1317,7 @@ func (p *Processor) scopeOutcomeTTL() time.Duration {
 // flux-success for a Kustomization that visit may never report. deliver keeps
 // the admission mark (nothing to retry) but treats the delivery as obsolete,
 // not as done.
-func (p *Processor) reconcileLabels(ctx context.Context, owner, repo, scope string, pr bridgegithub.PRInfo, outcome bridgegithub.Outcome) error {
+func (p *Processor) reconcileLabels(ctx context.Context, owner, repo, scope string, pr forge.PRInfo, outcome forge.Outcome) error {
 	if !p.cfg.PRLabelEnabled {
 		return nil
 	}
@@ -1341,7 +1341,7 @@ func (p *Processor) reconcileLabels(ctx context.Context, owner, repo, scope stri
 		return fmt.Errorf("record the head's Kustomization: %w", err)
 	}
 	err := p.applyPRLabel(ctx, owner, repo, pr, outcome)
-	if errors.Is(err, bridgegithub.ErrPRHeadMoved) {
+	if errors.Is(err, forge.ErrPRHeadMoved) {
 		return fmt.Errorf("%w: %w", errVisitObsolete, err)
 	}
 	return err
@@ -1391,8 +1391,8 @@ func (p *Processor) reconcileLabels(ctx context.Context, owner, repo, scope stri
 // scripts or transactions on the backend), the remaining window is the one
 // backend round trip between that read and the write, and needs two head
 // changes within it.
-func (p *Processor) resolveHeadEpochs(ctx context.Context, owner, repo string, prs []bridgegithub.PRInfo) ([]bridgegithub.PRInfo, error) {
-	out := make([]bridgegithub.PRInfo, 0, len(prs))
+func (p *Processor) resolveHeadEpochs(ctx context.Context, owner, repo string, prs []forge.PRInfo) ([]forge.PRInfo, error) {
+	out := make([]forge.PRInfo, 0, len(prs))
 	for _, pr := range prs {
 		if pr.State != "open" || pr.HeadSHA == "" {
 			out = append(out, pr)
@@ -1422,7 +1422,7 @@ func (p *Processor) resolveHeadEpochs(ctx context.Context, owner, repo string, p
 // renew. The error is the backend's: a read error (of the set or the
 // outcomes) wraps errHeadScopesUnreadable. onlyWithoutSet leaves a set
 // already there untouched.
-func (p *Processor) fillHeadScopes(owner, repo string, pr bridgegithub.PRInfo, visitKey string, onlyWithoutSet bool) (map[string]bool, error) {
+func (p *Processor) fillHeadScopes(owner, repo string, pr forge.PRInfo, visitKey string, onlyWithoutSet bool) (map[string]bool, error) {
 	set, err := p.dedupe.ReadHeadScopes(owner, repo, pr.Number, pr.HeadSHA)
 	if err != nil {
 		return nil, fmt.Errorf("%w: %w", errHeadScopesUnreadable, err)
@@ -1461,7 +1461,7 @@ func (p *Processor) fillHeadScopes(owner, repo string, pr bridgegithub.PRInfo, v
 // backfillHeadScopes fills the head's set from the outcomes of pr's visit (see
 // fillHeadScopes), on events skipped for the head. Best-effort: a later
 // skipped event retries.
-func (p *Processor) backfillHeadScopes(owner, repo string, pr bridgegithub.PRInfo) {
+func (p *Processor) backfillHeadScopes(owner, repo string, pr forge.PRInfo) {
 	if _, err := p.fillHeadScopes(owner, repo, pr, pr.AdmissionKey(), false); err != nil {
 		p.logger.Debug("head Kustomization backfill failed; a later event retries",
 			"owner", owner, "repo", repo, "pr", pr.Number, "head_sha", pr.HeadSHA, "error", err.Error())
@@ -1483,7 +1483,7 @@ var errHeadScopesUnreadable = errors.New("head's Kustomizations unreadable")
 // it, and a Kustomization the head retired (it reported its own removal) is
 // marked so and left off. The new visit's outcomes stay empty. A head never
 // visited has an empty set and costs two reads.
-func (p *Processor) relistHeadScopes(owner, repo string, pr bridgegithub.PRInfo) error {
+func (p *Processor) relistHeadScopes(owner, repo string, pr forge.PRInfo) error {
 	if !p.cfg.PRLabelEnabled {
 		return nil
 	}
@@ -1535,7 +1535,7 @@ const headVisitAttempts = 3
 
 // resolveHeadEpoch is resolveHeadEpochs for one open PR; ok is false when the
 // PR is dropped from this event, err is set when its visit can't be read.
-func (p *Processor) resolveHeadEpoch(ctx context.Context, owner, repo string, pr bridgegithub.PRInfo) (bridgegithub.PRInfo, bool, error) {
+func (p *Processor) resolveHeadEpoch(ctx context.Context, owner, repo string, pr forge.PRInfo) (forge.PRInfo, bool, error) {
 	for range headVisitAttempts {
 		head, epoch, known, err := p.dedupe.PRHeadEpoch(owner, repo, pr.Number)
 		if err != nil {
@@ -1651,7 +1651,7 @@ var errVisitObsolete = errors.New("the PR moved to another head, or returned to 
 // An unreadable record returns the error: the caller can't tell an obsolete
 // visit from the current one, so it changes nothing and leaves the PR to a
 // later event.
-func (p *Processor) visitObsolete(owner, repo string, pr bridgegithub.PRInfo) (bool, error) {
+func (p *Processor) visitObsolete(owner, repo string, pr forge.PRInfo) (bool, error) {
 	if pr.HeadSHA == "" {
 		return false, nil
 	}
@@ -1676,7 +1676,7 @@ func (p *Processor) visitObsolete(owner, repo string, pr bridgegithub.PRInfo) (b
 // holds this head's aggregate, which also keeps a reviewer's manual label
 // removal standing for the head. A failure is logged only; a later event
 // retries.
-func (p *Processor) reassertPRLabel(ctx context.Context, owner, repo string, pr bridgegithub.PRInfo) {
+func (p *Processor) reassertPRLabel(ctx context.Context, owner, repo string, pr forge.PRInfo) {
 	if !p.cfg.PRLabelEnabled || pr.HeadSHA == "" {
 		return
 	}
@@ -1700,7 +1700,7 @@ func (p *Processor) reassertPRLabel(ctx context.Context, owner, repo string, pr 
 		return
 	}
 	p.backfillHeadScopes(owner, repo, pr)
-	if err := p.applyPRLabel(ctx, owner, repo, pr, bridgegithub.OutcomeNone); err != nil {
+	if err := p.applyPRLabel(ctx, owner, repo, pr, forge.OutcomeNone); err != nil {
 		p.logger.Debug("PR label re-assert on a skipped head failed; a later event retries",
 			"owner", owner, "repo", repo, "pr", pr.Number, "head_sha", pr.HeadSHA, "error", err.Error())
 	}
@@ -1741,7 +1741,7 @@ func (p *Processor) reassertPRLabel(ctx context.Context, owner, repo string, pr 
 //
 // A visit that is no longer the PR's current one writes nothing and returns
 // errVisitObsolete; the current visit's events label the PR.
-func (p *Processor) applyPRLabel(ctx context.Context, owner, repo string, pr bridgegithub.PRInfo, fallback bridgegithub.Outcome) error {
+func (p *Processor) applyPRLabel(ctx context.Context, owner, repo string, pr forge.PRInfo, fallback forge.Outcome) error {
 	prNumber, headSHA := pr.Number, pr.HeadSHA
 	mu := &p.labelLocks[labelLockIndex(owner, repo, prNumber)]
 	mu.Lock()
@@ -1780,7 +1780,7 @@ func (p *Processor) applyPRLabel(ctx context.Context, owner, repo string, pr bri
 // returns the label to write (see applyPRLabel). skip reports a clear that
 // must not happen yet; rosterErr is set when success was held because the
 // roster couldn't be read. logHold logs why success was held.
-func (p *Processor) prLabelAggregate(owner, repo string, pr bridgegithub.PRInfo, fallback bridgegithub.Outcome, logHold bool) (agg bridgegithub.Outcome, skip bool, rosterErr error) {
+func (p *Processor) prLabelAggregate(owner, repo string, pr forge.PRInfo, fallback forge.Outcome, logHold bool) (agg forge.Outcome, skip bool, rosterErr error) {
 	prNumber, headSHA := pr.Number, pr.HeadSHA
 	scopes := p.dedupe.ScopeOutcomes(owner, repo, prNumber, pr.AdmissionKey())
 	agg = aggregatePRLabelOutcome(scopes)
@@ -1794,7 +1794,7 @@ func (p *Processor) prLabelAggregate(owner, repo string, pr bridgegithub.PRInfo,
 	// visibly flap (e.g. flux-success removed here, re-added seconds later when
 	// the surviving scope reports). Leave the existing labels in place — the
 	// pending scopes assert the right state when they report.
-	if agg == bridgegithub.OutcomeNone {
+	if agg == forge.OutcomeNone {
 		if roster := p.dedupe.PRScopes(owner, repo, prNumber); len(roster) > 0 {
 			if logHold {
 				p.logger.Debug("skipping label clear: roster still has pending scopes for this PR",
@@ -1803,7 +1803,7 @@ func (p *Processor) prLabelAggregate(owner, repo string, pr bridgegithub.PRInfo,
 			return agg, true, nil
 		}
 	}
-	if agg == bridgegithub.OutcomeSuccess {
+	if agg == forge.OutcomeSuccess {
 		// An unreadable roster is not an empty one: "no known scopes" would make
 		// any partial all-green view look complete. Hold success like a partial
 		// roster does.
@@ -1813,7 +1813,7 @@ func (p *Processor) prLabelAggregate(owner, repo string, pr bridgegithub.PRInfo,
 				p.logger.Warn("holding flux-success: PR roster unreadable; labelling the head flux-warning meanwhile",
 					"owner", owner, "repo", repo, "pr", prNumber, "head_sha", headSHA, "error", rerr.Error())
 			}
-			return bridgegithub.OutcomeWarning, false, rerr
+			return forge.OutcomeWarning, false, rerr
 		}
 		if !headCoversRoster(scopes, roster) {
 			if logHold {
@@ -1821,21 +1821,21 @@ func (p *Processor) prLabelAggregate(owner, repo string, pr bridgegithub.PRInfo,
 					"owner", owner, "repo", repo, "pr", prNumber, "head_sha", headSHA,
 					"reported", len(scopes), "roster", len(roster))
 			}
-			return bridgegithub.OutcomeWarning, false, nil
+			return forge.OutcomeWarning, false, nil
 		}
 	}
 	return agg, false, nil
 }
 
 // writePRLabels sets the PR's labels to agg and logs the result.
-func (p *Processor) writePRLabels(ctx context.Context, owner, repo string, prNumber int, headSHA string, agg bridgegithub.Outcome) error {
+func (p *Processor) writePRLabels(ctx context.Context, owner, repo string, prNumber int, headSHA string, agg forge.Outcome) error {
 	if err := p.commenter.SetPRLabels(ctx, owner, repo, prNumber, headSHA, agg); err != nil {
 		// The PR moved to another head since its (cached) lookup: this
 		// aggregate describes a commit the PR no longer carries, so nothing was
 		// written. Returned, not swallowed: delivery treats it as an obsolete
 		// visit (see reconcileLabels), and a de-scope lists its scope again
 		// (see descopeLabel), since the PR's current head decides both.
-		if errors.Is(err, bridgegithub.ErrPRHeadMoved) {
+		if errors.Is(err, forge.ErrPRHeadMoved) {
 			p.logger.Info("PR label not written: the PR head moved past the analysed commit",
 				"owner", owner, "repo", repo, "pr", prNumber, "head_sha", headSHA, "aggregate", string(agg), "detail", err.Error())
 			return err
@@ -1843,7 +1843,7 @@ func (p *Processor) writePRLabels(ctx context.Context, owner, repo string, prNum
 		// Another replica is reconciling this PR's labels, or an earlier write
 		// hit a rate limit whose cooldown runs: expected, and the returned error
 		// makes a later event retry (after the cooldown, see RateLimitCooldown).
-		if errors.Is(err, bridgegithub.ErrPRLabelsLocked) || errors.As(err, new(*bridgegithub.PRLabelCooldownError)) {
+		if errors.Is(err, forge.ErrPRLabelsLocked) || errors.As(err, new(*forge.PRLabelCooldownError)) {
 			p.logger.Debug("PR label update deferred",
 				"owner", owner, "repo", repo, "pr", prNumber, "aggregate", string(agg), "reason", err.Error())
 			return err
@@ -1890,23 +1890,23 @@ func headCoversRoster(headScopes map[string]string, roster []string) bool {
 // which clears ALL bridge labels. This is distinct from OutcomeWarning: a
 // genuine warning APPLIES the warning label, but a PR with nothing left to say
 // about must shed its labels entirely rather than acquire flux-warning.
-func aggregatePRLabelOutcome(scopeOutcomes map[string]string) bridgegithub.Outcome {
+func aggregatePRLabelOutcome(scopeOutcomes map[string]string) forge.Outcome {
 	if len(scopeOutcomes) == 0 {
-		return bridgegithub.OutcomeNone
+		return forge.OutcomeNone
 	}
 	allSuccess := true
 	for _, o := range scopeOutcomes {
-		if o == string(bridgegithub.OutcomeFailure) {
-			return bridgegithub.OutcomeFailure
+		if o == string(forge.OutcomeFailure) {
+			return forge.OutcomeFailure
 		}
-		if o != string(bridgegithub.OutcomeSuccess) {
+		if o != string(forge.OutcomeSuccess) {
 			allSuccess = false
 		}
 	}
 	if allSuccess {
-		return bridgegithub.OutcomeSuccess
+		return forge.OutcomeSuccess
 	}
-	return bridgegithub.OutcomeWarning
+	return forge.OutcomeWarning
 }
 
 // filterPRs narrows the SHA-lookup result to the PRs that should receive a
@@ -1932,7 +1932,7 @@ func aggregatePRLabelOutcome(scopeOutcomes map[string]string) bridgegithub.Outco
 // is the only attribution model that's robust to flat-monorepo layouts
 // where every Kustomization shares a similar spec.path.
 //
-// On per-PR errors (ListPRFiles, BlobResourceIDs), most are logged and
+// On per-PR errors (ListPRFiles, FileResourceIDs), most are logged and
 // the PR is treated as "no overlap" — a transient GitHub blip shouldn't
 // spam unrelated PRs. Rate-limit errors are an exception: they're
 // returned so the webhook handler classifies the event as `rate_limited`.
@@ -1946,8 +1946,8 @@ func aggregatePRLabelOutcome(scopeOutcomes map[string]string) bridgegithub.Outco
 // resources the PR added, and acting on it would erase the failure evidence),
 // and only via the cache-guarded RemoveComment — zero GitHub calls unless a
 // comment was actually recorded for this (PR, scope).
-func (p *Processor) filterPRs(ctx context.Context, owner, repo, ns, name, revision string, inventory map[string]struct{}, buildFiles map[string]struct{}, scopeFailed bool, inventoryTrusted bool, selfRemovalPath string, prs []bridgegithub.PRInfo) ([]bridgegithub.PRInfo, int, []string, map[int]bool, error) {
-	var out []bridgegithub.PRInfo
+func (p *Processor) filterPRs(ctx context.Context, owner, repo, ns, name, revision string, inventory map[string]struct{}, buildFiles map[string]struct{}, scopeFailed bool, inventoryTrusted bool, selfRemovalPath string, prs []forge.PRInfo) ([]forge.PRInfo, int, []string, map[int]bool, error) {
+	var out []forge.PRInfo
 	var finalized int
 	// prunedToVerify accumulates the inventory IDs of resources that attributed
 	// PRs removed AND this reconcile pruned — the caller re-checks each to catch
@@ -1971,9 +1971,9 @@ func (p *Processor) filterPRs(ctx context.Context, owner, repo, ns, name, revisi
 				"pr", pr.Number, "labels", pr.Labels, "required", p.cfg.RequiredPRLabels)
 			continue
 		}
-		files, err := p.commenter.ListPRFiles(ctx, owner, repo, pr.Number, pr.HeadSHA)
+		files, err := p.commenter.ListPRFiles(ctx, owner, repo, pr)
 		if err != nil {
-			if bridgegithub.IsRateLimit(err) {
+			if forge.IsRateLimit(err) {
 				return nil, 0, nil, nil, err
 			}
 			p.logger.Warn("ListPRFiles failed; skipping PR (fail-closed to avoid spamming unrelated PRs)",
@@ -2120,7 +2120,7 @@ func (p *Processor) filterPRs(ctx context.Context, owner, repo, ns, name, revisi
 // and again after the label write; when the PR moved on in between (the check
 // and the write aren't atomic), the roster entry the marker replaced is put
 // back.
-func (p *Processor) descopeLabel(ctx context.Context, owner, repo string, pr bridgegithub.PRInfo, scope string) {
+func (p *Processor) descopeLabel(ctx context.Context, owner, repo string, pr forge.PRInfo, scope string) {
 	listed, descoping, err := p.dedupe.ReadPRScopeState(owner, repo, pr.Number, scope)
 	if err != nil {
 		p.logger.Warn("de-scope label update deferred: PR roster unreadable",
@@ -2153,8 +2153,8 @@ func (p *Processor) descopeLabel(ctx context.Context, owner, repo string, pr bri
 			"pr", pr.Number, "kustomization", scope, "error", err.Error())
 		return // the marker stays for the next event's retry
 	}
-	if err := p.applyPRLabel(ctx, owner, repo, pr, bridgegithub.OutcomeNone); err != nil {
-		if listed && (errors.Is(err, errVisitObsolete) || errors.Is(err, bridgegithub.ErrPRHeadMoved)) {
+	if err := p.applyPRLabel(ctx, owner, repo, pr, forge.OutcomeNone); err != nil {
+		if listed && (errors.Is(err, errVisitObsolete) || errors.Is(err, forge.ErrPRHeadMoved)) {
 			// The PR moved on while this de-scope ran: list the scope again, so
 			// the current visit keeps waiting for it. If that visit doesn't
 			// carry it either, its own events de-scope it. (A scope that wasn't
@@ -2264,7 +2264,7 @@ func readinessRefsFor(refs []string, eventNamespace, eventName string) []string 
 //   - prunedIDs — when matched via prune, the full inventory IDs of the removed
 //     resources confirmed in the prune set, for the caller's teardown re-check.
 //   - err — set ONLY for rate-limit errors (propagated so the handler classifies
-//     the event and skips the dedupe Forget). Other BlobResourceIDs errors are
+//     the event and skips the dedupe Forget). Other FileResourceIDs errors are
 //     logged, flip definitive to false, and the file is treated as no-overlap.
 //
 // pruneSet attributes a pure-deletion PR by what THIS reconcile removed: a
@@ -2273,7 +2273,7 @@ func readinessRefsFor(refs []string, eventNamespace, eventName string) []string 
 // a `removed` file declaring a child Kustomization the PARENT just pruned is
 // attributed to that parent (case (b) — the only place a whole-Kustomization
 // teardown can be reported, since the deleted child stops emitting events).
-func (p *Processor) prTouchesInventory(ctx context.Context, owner, repo string, prNumber int, files []bridgegithub.PRFile, inventory map[string]struct{}, buildFiles map[string]struct{}, scopeFailed bool, eventNamespace, eventName string, pruneSet pruneSetProvider, baseRef string) (matched, definitive, removedAbsent bool, prunedIDs []string, err error) {
+func (p *Processor) prTouchesInventory(ctx context.Context, owner, repo string, prNumber int, files []forge.PRFile, inventory map[string]struct{}, buildFiles map[string]struct{}, scopeFailed bool, eventNamespace, eventName string, pruneSet pruneSetProvider, baseRef string) (matched, definitive, removedAbsent bool, prunedIDs []string, err error) {
 	// selfID is THIS Kustomization's own CR object. A changed file that declares
 	// it means the PR edits this Kustomization's definition → attribute here.
 	selfID := eventNamespace + "_" + eventName + "_" + fluxKustomizationGroupKind
@@ -2390,7 +2390,7 @@ func (p *Processor) prTouchesInventory(ctx context.Context, owner, repo string, 
 		if (presentMatch || pruneMatched || buildMatch) && (outOfBuild || (f.Status != "removed" && f.Status != "modified")) {
 			continue
 		}
-		if f.BlobSHA == "" {
+		if f.ContentRef == "" {
 			// Files without a SHA (e.g. deletions in some API responses)
 			// can't be fetched; treat as no overlap — but, exactly like a
 			// blob-fetch error below, an unevaluated file means a "no
@@ -2399,14 +2399,14 @@ func (p *Processor) prTouchesInventory(ctx context.Context, owner, repo string, 
 			definitive = false
 			continue
 		}
-		ids, berr := p.commenter.BlobResourceIDs(ctx, owner, repo, f.BlobSHA)
+		ids, berr := p.commenter.FileResourceIDs(ctx, owner, repo, f.ContentRef)
 		ids, complete := splitParsedIDs(ids)
 		if berr != nil {
-			if bridgegithub.IsRateLimit(berr) {
+			if forge.IsRateLimit(berr) {
 				return false, false, false, nil, berr
 			}
-			p.logger.Warn("BlobResourceIDs failed; treating file as no-overlap",
-				"pr", prNumber, "path", f.Path, "sha", f.BlobSHA, "error", berr.Error())
+			p.logger.Warn("FileResourceIDs failed; treating file as no-overlap",
+				"pr", prNumber, "path", f.Path, "sha", f.ContentRef, "error", berr.Error())
 			// Couldn't read this file — the overall "no match" verdict is no
 			// longer trustworthy, so block any destructive cleanup.
 			definitive = false
@@ -2585,7 +2585,7 @@ func (p *Processor) prTouchesInventory(ctx context.Context, owner, repo string, 
 				definitive = false
 			}
 			if berr != nil {
-				if bridgegithub.IsRateLimit(berr) {
+				if forge.IsRateLimit(berr) {
 					return false, false, false, nil, berr
 				}
 				p.logger.Warn("BaseFileResourceIDs failed; can't diff in-place removal",
@@ -3770,7 +3770,7 @@ func buildKstatusBody(statuses, podStatuses []readiness.ResourceStatus, podsScan
 	var marker, summary string
 	noun := workloadNoun(podStatuses)
 	switch computeOutcome(statuses, podStatuses, settled, reconcileFailedMsg != "", reconcileWaitingMsg != "", helmReleasesPending) {
-	case bridgegithub.OutcomeFailure:
+	case forge.OutcomeFailure:
 		marker = statusEmojiFailure
 		// A reconcile failure is the root cause and outranks the table counts:
 		// the tables describe the last-applied state, which may look entirely
@@ -3780,7 +3780,7 @@ func buildKstatusBody(statuses, podStatuses []readiness.ResourceStatus, podsScan
 		} else {
 			summary = failureSummary(invFailed, len(statuses), podFailed, len(podStatuses), noun)
 		}
-	case bridgegithub.OutcomeWarning:
+	case forge.OutcomeWarning:
 		marker = statusEmojiWarning
 		// A dependency wait outranks the table counts for the same reason a
 		// reconcile failure does: it is the root cause of the not-green state,
@@ -4630,7 +4630,7 @@ func backtickRun(s string, n int) int {
 // Shared with the PR-label reconciliation so the label state mirrors
 // the per-comment marker exactly — a comment with ❌ always pairs with
 // `flux-failed`, ✅ with `flux-success`, ⚠️ with neither.
-func computeOutcome(statuses, podStatuses []readiness.ResourceStatus, settled, reconcileFailed, reconcileWaiting, helmReleasesPending bool) bridgegithub.Outcome {
+func computeOutcome(statuses, podStatuses []readiness.ResourceStatus, settled, reconcileFailed, reconcileWaiting, helmReleasesPending bool) forge.Outcome {
 	invFailed, invNotCurrent := countStatuses(statuses)
 	podFailed, podNotCurrent := countStatuses(podStatuses)
 	switch {
@@ -4639,16 +4639,16 @@ func computeOutcome(statuses, podStatuses []readiness.ResourceStatus, settled, r
 		// failure kept the analysed revision off the cluster, a failed health
 		// check or prune left it applied but failing. Either way, however
 		// green the LIVE inventory polls, the deploy under review is a failure.
-		return bridgegithub.OutcomeFailure
+		return forge.OutcomeFailure
 	case invFailed > 0 || podFailed > 0:
-		return bridgegithub.OutcomeFailure
+		return forge.OutcomeFailure
 	case reconcileWaiting || invNotCurrent > 0 || podNotCurrent > 0 || !settled || helmReleasesPending:
 		// reconcileWaiting: the Kustomization is queued behind a dependsOn
 		// target (DependencyNotReady) — not green yet, but nothing failed;
 		// the wait self-resolves when the dependency reconciles.
-		return bridgegithub.OutcomeWarning
+		return forge.OutcomeWarning
 	default:
-		return bridgegithub.OutcomeSuccess
+		return forge.OutcomeSuccess
 	}
 }
 
@@ -4681,8 +4681,8 @@ const rolloutInProgressNote = "## Rollout In Progress\n" +
 // (ProgressingWithRetry), or a Deployment with ReplicaFailure / FailedCreate.
 // A rollout that later stalls still surfaces: Helm's timeout turns the
 // HelmRelease Failed and the next evaluation reports ❌.
-func rolloutInProgress(outcome bridgegithub.Outcome, statuses, podStatuses []readiness.ResourceStatus, podNamespace string, podsScanned, reconcileWaiting, helmReleasesPending bool) bool {
-	if outcome != bridgegithub.OutcomeWarning || !podsScanned || reconcileWaiting || helmReleasesPending {
+func rolloutInProgress(outcome forge.Outcome, statuses, podStatuses []readiness.ResourceStatus, podNamespace string, podsScanned, reconcileWaiting, helmReleasesPending bool) bool {
+	if outcome != forge.OutcomeWarning || !podsScanned || reconcileWaiting || helmReleasesPending {
 		return false
 	}
 	for _, rows := range [][]readiness.ResourceStatus{statuses, podStatuses} {
@@ -5094,8 +5094,8 @@ const (
 // (DEDUPE_PR_REEVAL_TTL == 0). The cadence is worded as a floor ("at most once
 // every …") because the TTL is the minimum gap — actual retries are driven by
 // Flux re-emitting events, not a guaranteed timer.
-func retryPolicyNote(cfg *config.Config, outcome bridgegithub.Outcome) string {
-	if cfg == nil || outcome == bridgegithub.OutcomeSuccess || cfg.DedupePRReEvalTTL <= 0 {
+func retryPolicyNote(cfg *config.Config, outcome forge.Outcome) string {
+	if cfg == nil || outcome == forge.OutcomeSuccess || cfg.DedupePRReEvalTTL <= 0 {
 		return ""
 	}
 	every := compactDuration(cfg.DedupePRReEvalTTL)

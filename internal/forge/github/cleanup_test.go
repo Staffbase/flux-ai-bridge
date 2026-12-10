@@ -25,7 +25,7 @@ import (
 	"time"
 
 	"github.com/staffbase/flux-ai-bridge/internal/fetchcache"
-	bridgegithub "github.com/staffbase/flux-ai-bridge/internal/github"
+	"github.com/staffbase/flux-ai-bridge/internal/forge"
 )
 
 // mapCache is a plain in-memory cache whose contents a test can copy, e.g. to
@@ -144,7 +144,7 @@ func (s *commentServer) mux() *http.ServeMux {
 func TestRemoveComment_ColdCacheFindsScopedComment(t *testing.T) {
 	ctx := context.Background()
 	srv := &commentServer{live: map[int64]string{}, nextID: 1}
-	poster := newCommenterWithOptions(t, srv.mux(), bridgegithub.Options{Cache: fetchcache.NewLRU(64)})
+	poster := newCommenterWithOptions(t, srv.mux(), forge.Options{Cache: fetchcache.NewLRU(64)})
 	if err := poster.PostOrUpdateComment(ctx, "owner", "repo", "apps", "api", 42, "failing"); err != nil {
 		t.Fatalf("post api: %v", err)
 	}
@@ -152,7 +152,7 @@ func TestRemoveComment_ColdCacheFindsScopedComment(t *testing.T) {
 		t.Fatalf("post web: %v", err)
 	}
 
-	c := newCommenterWithOptions(t, srv.mux(), bridgegithub.Options{Cache: fetchcache.NewLRU(64)}) // cache lost
+	c := newCommenterWithOptions(t, srv.mux(), forge.Options{Cache: fetchcache.NewLRU(64)}) // cache lost
 	if err := c.RemoveComment(ctx, "owner", "repo", "apps", "api", 42); err != nil {
 		t.Fatalf("RemoveComment: %v", err)
 	}
@@ -200,7 +200,7 @@ func TestRemoveComment_ColdCacheFindsScopedComment(t *testing.T) {
 func TestPostOrUpdateComment_SwapCleanupSurvivesCancellation(t *testing.T) {
 	srv := &commentServer{live: map[int64]string{}, nextID: 1}
 	cache := fetchcache.NewLRU(64)
-	c := newCommenterWithOptions(t, srv.mux(), bridgegithub.Options{Cache: cache})
+	c := newCommenterWithOptions(t, srv.mux(), forge.Options{Cache: cache})
 
 	if err := c.PostOrUpdateComment(context.Background(), "owner", "repo", "apps", "api", 42, "state A"); err != nil {
 		t.Fatalf("first post: %v", err)
@@ -245,7 +245,7 @@ func TestPostOrUpdateComment_SwapCleanupSurvivesCancellation(t *testing.T) {
 func TestPostOrUpdateComment_CrashMidSwapIsSweptByNextPost(t *testing.T) {
 	srv := &commentServer{live: map[int64]string{}, nextID: 1}
 	cache := newMapCache(nil)
-	c := newCommenterWithOptions(t, srv.mux(), bridgegithub.Options{Cache: cache})
+	c := newCommenterWithOptions(t, srv.mux(), forge.Options{Cache: cache})
 	if err := c.PostOrUpdateComment(context.Background(), "owner", "repo", "apps", "api", 42, "state A"); err != nil {
 		t.Fatalf("first post: %v", err)
 	}
@@ -272,7 +272,7 @@ func TestPostOrUpdateComment_CrashMidSwapIsSweptByNextPost(t *testing.T) {
 
 	// Restart: the PR still has both comments, the cache what it had then.
 	after := &commentServer{live: liveAtCrash, nextID: 100}
-	restarted := newCommenterWithOptions(t, after.mux(), bridgegithub.Options{Cache: newMapCache(cacheAtCrash)})
+	restarted := newCommenterWithOptions(t, after.mux(), forge.Options{Cache: newMapCache(cacheAtCrash)})
 	if err := restarted.PostOrUpdateComment(context.Background(), "owner", "repo", "apps", "api", 42, "state B"); err != nil {
 		t.Fatalf("post after restart: %v", err)
 	}
@@ -293,10 +293,10 @@ func TestPostOrUpdateComment_CrashMidSwapIsSweptByNextPost(t *testing.T) {
 // live) — but the cache stays cold, so the next post re-lists and sweeps.
 func TestPostOrUpdateComment_CurrentCommentDuplicateDeleteTolerated(t *testing.T) {
 	srv := &commentServer{live: map[int64]string{}, nextID: 1}
-	c := newCommenterWithOptions(t, srv.mux(), bridgegithub.Options{Cache: fetchcache.NewLRU(64)})
+	c := newCommenterWithOptions(t, srv.mux(), forge.Options{Cache: fetchcache.NewLRU(64)})
 
 	// Seed two identical bridge comments via a cache-less commenter.
-	seed := newCommenterWithOptions(t, srv.mux(), bridgegithub.Options{KeepCommentHistory: true})
+	seed := newCommenterWithOptions(t, srv.mux(), forge.Options{KeepCommentHistory: true})
 	for range 2 {
 		if err := seed.PostOrUpdateComment(context.Background(), "owner", "repo", "apps", "api", 42, "state A"); err != nil {
 			t.Fatalf("seed: %v", err)
@@ -345,9 +345,9 @@ func TestSetPRLabels_EscapesLabelNamesInPath(t *testing.T) {
 		mu.Unlock()
 		w.WriteHeader(http.StatusOK)
 	})
-	cm := newCommenterWithOptions(t, mux, bridgegithub.Options{PRLabelSuccess: "status/ok", PRLabelFailure: "wip#1", PRLabelWarning: "needs look"})
+	cm := newCommenterWithOptions(t, mux, forge.Options{PRLabelSuccess: "status/ok", PRLabelFailure: "wip#1", PRLabelWarning: "needs look"})
 	// OutcomeNone removes all three, so every name goes through the DELETE path.
-	if err := cm.SetPRLabels(context.Background(), "owner", "repo", 42, "h1", bridgegithub.OutcomeNone); err != nil {
+	if err := cm.SetPRLabels(context.Background(), "owner", "repo", 42, "h1", forge.OutcomeNone); err != nil {
 		t.Fatalf("SetPRLabels: %v", err)
 	}
 	want := map[string]bool{"status%2Fok": true, "wip%231": true, "needs%20look": true}
@@ -366,7 +366,7 @@ func TestSetPRLabels_EscapesLabelNamesInPath(t *testing.T) {
 // break, an open code fence closed, and a note appended.
 func TestPostOrUpdateComment_TruncatesOversizedBody(t *testing.T) {
 	srv := &commentServer{live: map[int64]string{}, nextID: 1}
-	c := newCommenterWithOptions(t, srv.mux(), bridgegithub.Options{Cache: fetchcache.NewLRU(64)})
+	c := newCommenterWithOptions(t, srv.mux(), forge.Options{Cache: fetchcache.NewLRU(64)})
 
 	body := "## Resource Status\n```\n" + strings.Repeat("a long log line that keeps going\n", 3000)
 	if err := c.PostOrUpdateComment(context.Background(), "owner", "repo", "apps", "api", 42, body); err != nil {
@@ -403,7 +403,7 @@ func TestPostOrUpdateComment_TruncationClosesMatchingFence(t *testing.T) {
 	for name, fence := range map[string]string{"four backticks": "````", "tildes": "~~~"} {
 		t.Run(name, func(t *testing.T) {
 			srv := &commentServer{live: map[int64]string{}, nextID: 1}
-			c := newCommenterWithOptions(t, srv.mux(), bridgegithub.Options{Cache: fetchcache.NewLRU(64)})
+			c := newCommenterWithOptions(t, srv.mux(), forge.Options{Cache: fetchcache.NewLRU(64)})
 			body := "## Logs\n" + fence + "\n```\n" + strings.Repeat("a long log line that keeps going\n", 3000)
 			if err := c.PostOrUpdateComment(context.Background(), "owner", "repo", "apps", "api", 42, body); err != nil {
 				t.Fatalf("post: %v", err)
@@ -425,12 +425,12 @@ func TestPostOrUpdateComment_TruncationClosesMatchingFence(t *testing.T) {
 // comment: a state change on one never swaps or deletes the other's.
 func TestPostOrUpdateComment_InstancesKeepSeparateComments(t *testing.T) {
 	srv := &commentServer{live: map[int64]string{}, nextID: 1}
-	east := newCommenterWithOptions(t, srv.mux(), bridgegithub.Options{InstanceID: "east"})
-	west := newCommenterWithOptions(t, srv.mux(), bridgegithub.Options{InstanceID: "west"})
+	east := newCommenterWithOptions(t, srv.mux(), forge.Options{InstanceID: "east"})
+	west := newCommenterWithOptions(t, srv.mux(), forge.Options{InstanceID: "west"})
 	ctx := context.Background()
 
 	for _, step := range []struct {
-		c    *bridgegithub.Commenter
+		c    *forge.Commenter
 		body string
 	}{{east, "east: state A"}, {west, "west: state A"}, {east, "east: state B"}} {
 		if err := step.c.PostOrUpdateComment(ctx, "owner", "repo", "flux-system", "apps", 42, step.body); err != nil {

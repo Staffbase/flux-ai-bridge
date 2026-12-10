@@ -28,7 +28,7 @@ import (
 	"time"
 
 	"github.com/staffbase/flux-ai-bridge/internal/fetchcache"
-	bridgegithub "github.com/staffbase/flux-ai-bridge/internal/github"
+	"github.com/staffbase/flux-ai-bridge/internal/forge"
 )
 
 // flakyCache is an in-memory cache whose Delete and Put can be made to fail,
@@ -61,7 +61,7 @@ func TestPostOrUpdateComment_UnconfirmedRecordDropSkipsTheSwap(t *testing.T) {
 	ctx := context.Background()
 	srv := &commentServer{live: map[int64]string{}, nextID: 1}
 	cache := &flakyCache{Cache: fetchcache.NewLRU(64)}
-	c := newCommenterWithOptions(t, srv.mux(), bridgegithub.Options{Cache: cache})
+	c := newCommenterWithOptions(t, srv.mux(), forge.Options{Cache: cache})
 	if err := c.PostOrUpdateComment(ctx, "owner", "repo", "apps", "api", 42, "state A"); err != nil {
 		t.Fatalf("post A: %v", err)
 	}
@@ -100,7 +100,7 @@ func TestRemoveComment_UnrecordedRemovalDoesNotStrandTheOldRecord(t *testing.T) 
 	ctx := context.Background()
 	srv := &commentServer{live: map[int64]string{}, nextID: 1}
 	cache := &flakyCache{Cache: fetchcache.NewLRU(64)}
-	c := newCommenterWithOptions(t, srv.mux(), bridgegithub.Options{Cache: cache})
+	c := newCommenterWithOptions(t, srv.mux(), forge.Options{Cache: cache})
 	if err := c.PostOrUpdateComment(ctx, "owner", "repo", "apps", "api", 42, "failing"); err != nil {
 		t.Fatalf("post: %v", err)
 	}
@@ -179,8 +179,8 @@ func TestSetPRLabels_UnconfirmedRecordDropSkipsTheReconcile(t *testing.T) {
 	ctx := context.Background()
 	state := &labelState{labels: map[string]bool{}}
 	cache := &flakyCache{Cache: fetchcache.NewLRU(64)}
-	c := newCommenterWithOptions(t, state.mux(), bridgegithub.Options{Cache: cache})
-	if err := c.SetPRLabels(ctx, "owner", "repo", 42, "h1", bridgegithub.OutcomeSuccess); err != nil {
+	c := newCommenterWithOptions(t, state.mux(), forge.Options{Cache: cache})
+	if err := c.SetPRLabels(ctx, "owner", "repo", 42, "h1", forge.OutcomeSuccess); err != nil {
 		t.Fatalf("success: %v", err)
 	}
 
@@ -188,7 +188,7 @@ func TestSetPRLabels_UnconfirmedRecordDropSkipsTheReconcile(t *testing.T) {
 	state.mu.Lock()
 	state.failRemove = true
 	state.mu.Unlock()
-	if err := c.SetPRLabels(ctx, "owner", "repo", 42, "h1", bridgegithub.OutcomeFailure); err == nil {
+	if err := c.SetPRLabels(ctx, "owner", "repo", 42, "h1", forge.OutcomeFailure); err == nil {
 		t.Error("failure reconcile with an unconfirmed record drop returned nil")
 	}
 
@@ -196,7 +196,7 @@ func TestSetPRLabels_UnconfirmedRecordDropSkipsTheReconcile(t *testing.T) {
 	state.mu.Lock()
 	state.failRemove = false
 	state.mu.Unlock()
-	if err := c.SetPRLabels(ctx, "owner", "repo", 42, "h1", bridgegithub.OutcomeSuccess); err != nil {
+	if err := c.SetPRLabels(ctx, "owner", "repo", 42, "h1", forge.OutcomeSuccess); err != nil {
 		t.Fatalf("success again: %v", err)
 	}
 	if got := state.names(); len(got) != 1 || got[0] != "flux-success" {

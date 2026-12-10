@@ -28,7 +28,7 @@ import (
 	"github.com/alicebob/miniredis/v2"
 	"github.com/redis/go-redis/v9"
 	"github.com/staffbase/flux-ai-bridge/internal/fetchcache"
-	bridgegithub "github.com/staffbase/flux-ai-bridge/internal/github"
+	"github.com/staffbase/flux-ai-bridge/internal/forge"
 )
 
 const (
@@ -80,9 +80,9 @@ func TestSetPRLabels_SkipsWhileAnotherReplicaHoldsTheLock(t *testing.T) {
 	}
 
 	var calls atomic.Int32
-	c := newCommenterWithOptions(t, labelCallMux(&calls, nil), bridgegithub.Options{Cache: replicaA})
-	err = c.SetPRLabels(ctx, "owner", "repo", 42, "h1", bridgegithub.OutcomeFailure)
-	if !errors.Is(err, bridgegithub.ErrPRLabelsLocked) {
+	c := newCommenterWithOptions(t, labelCallMux(&calls, nil), forge.Options{Cache: replicaA})
+	err = c.SetPRLabels(ctx, "owner", "repo", 42, "h1", forge.OutcomeFailure)
+	if !errors.Is(err, forge.ErrPRLabelsLocked) {
 		t.Fatalf("SetPRLabels while locked: err = %v, want ErrPRLabelsLocked", err)
 	}
 	if n := calls.Load(); n != 0 {
@@ -96,7 +96,7 @@ func TestSetPRLabels_SkipsWhileAnotherReplicaHoldsTheLock(t *testing.T) {
 	}
 
 	releaseB()
-	if err := c.SetPRLabels(ctx, "owner", "repo", 42, "h1", bridgegithub.OutcomeFailure); err != nil {
+	if err := c.SetPRLabels(ctx, "owner", "repo", 42, "h1", forge.OutcomeFailure); err != nil {
 		t.Fatalf("SetPRLabels after release: %v", err)
 	}
 	if calls.Load() == 0 {
@@ -119,8 +119,8 @@ func TestSetPRLabels_HoldsTheLockWhileWriting(t *testing.T) {
 			unlocked.Add(1)
 		}
 	})
-	c := newCommenterWithOptions(t, mux, bridgegithub.Options{Cache: replicaA})
-	if err := c.SetPRLabels(context.Background(), "owner", "repo", 42, "h1", bridgegithub.OutcomeSuccess); err != nil {
+	c := newCommenterWithOptions(t, mux, forge.Options{Cache: replicaA})
+	if err := c.SetPRLabels(context.Background(), "owner", "repo", 42, "h1", forge.OutcomeSuccess); err != nil {
 		t.Fatalf("SetPRLabels: %v", err)
 	}
 	if calls.Load() == 0 {
@@ -137,8 +137,8 @@ func TestSetPRLabels_UnchangedOutcomeIgnoresTheLock(t *testing.T) {
 	_, replicaA, replicaB := labelReplicas(t)
 	ctx := context.Background()
 	var calls atomic.Int32
-	c := newCommenterWithOptions(t, labelCallMux(&calls, nil), bridgegithub.Options{Cache: replicaA})
-	if err := c.SetPRLabels(ctx, "owner", "repo", 42, "h1", bridgegithub.OutcomeSuccess); err != nil {
+	c := newCommenterWithOptions(t, labelCallMux(&calls, nil), forge.Options{Cache: replicaA})
+	if err := c.SetPRLabels(ctx, "owner", "repo", 42, "h1", forge.OutcomeSuccess); err != nil {
 		t.Fatalf("first SetPRLabels: %v", err)
 	}
 	before := calls.Load()
@@ -148,7 +148,7 @@ func TestSetPRLabels_UnchangedOutcomeIgnoresTheLock(t *testing.T) {
 		t.Fatalf("replica B TryLock = (ok %v, err %v)", ok, err)
 	}
 	defer releaseB()
-	if err := c.SetPRLabels(ctx, "owner", "repo", 42, "h1", bridgegithub.OutcomeSuccess); err != nil {
+	if err := c.SetPRLabels(ctx, "owner", "repo", 42, "h1", forge.OutcomeSuccess); err != nil {
 		t.Fatalf("unchanged SetPRLabels while locked: %v", err)
 	}
 	if calls.Load() != before {
@@ -168,11 +168,11 @@ func TestSetPRLabels_SkipsWhenTheHeadMoved(t *testing.T) {
 		_ = json.NewEncoder(w).Encode(map[string]any{"number": 42, "state": "open", "head": map[string]any{"sha": "H1"}})
 	})
 	store := fetchcache.NewLRU(64)
-	c := newCommenterWithOptions(t, mux, bridgegithub.Options{Cache: store})
+	c := newCommenterWithOptions(t, mux, forge.Options{Cache: store})
 	ctx := context.Background()
 
-	err := c.SetPRLabels(ctx, "owner", "repo", 42, "h2", bridgegithub.OutcomeWarning)
-	if !errors.Is(err, bridgegithub.ErrPRHeadMoved) {
+	err := c.SetPRLabels(ctx, "owner", "repo", 42, "h2", forge.OutcomeWarning)
+	if !errors.Is(err, forge.ErrPRHeadMoved) {
 		t.Fatalf("SetPRLabels for a head the PR left: err = %v, want ErrPRHeadMoved", err)
 	}
 	if n := calls.Load(); n != 0 {
@@ -183,7 +183,7 @@ func TestSetPRLabels_SkipsWhenTheHeadMoved(t *testing.T) {
 	}
 
 	// The live head (compared case-insensitively) labels as before.
-	if err := c.SetPRLabels(ctx, "owner", "repo", 42, "h1", bridgegithub.OutcomeSuccess); err != nil {
+	if err := c.SetPRLabels(ctx, "owner", "repo", 42, "h1", forge.OutcomeSuccess); err != nil {
 		t.Fatalf("SetPRLabels for the live head: %v", err)
 	}
 	if calls.Load() == 0 {
@@ -209,19 +209,19 @@ func TestSetPRLabels_RateLimitCoolsDownEveryReplica(t *testing.T) {
 		w.WriteHeader(http.StatusForbidden)
 		_ = json.NewEncoder(w).Encode(map[string]any{"message": "API rate limit exceeded"})
 	})
-	a := newCommenterWithOptions(t, limited, bridgegithub.Options{Cache: replicaA})
-	if err := a.SetPRLabels(ctx, "owner", "repo", 42, "h1", bridgegithub.OutcomeFailure); bridgegithub.RateLimitCooldown(err) == 0 {
+	a := newCommenterWithOptions(t, limited, forge.Options{Cache: replicaA})
+	if err := a.SetPRLabels(ctx, "owner", "repo", 42, "h1", forge.OutcomeFailure); forge.RateLimitCooldown(err) == 0 {
 		t.Fatalf("rate-limited label write: err = %v, want a rate-limit error", err)
 	}
 
 	var calls atomic.Int32
-	b := newCommenterWithOptions(t, labelCallMux(&calls, nil), bridgegithub.Options{Cache: replicaB})
-	err := b.SetPRLabels(ctx, "owner", "repo", 42, "h1", bridgegithub.OutcomeSuccess)
-	var cooling *bridgegithub.PRLabelCooldownError
+	b := newCommenterWithOptions(t, labelCallMux(&calls, nil), forge.Options{Cache: replicaB})
+	err := b.SetPRLabels(ctx, "owner", "repo", 42, "h1", forge.OutcomeSuccess)
+	var cooling *forge.PRLabelCooldownError
 	if !errors.As(err, &cooling) {
 		t.Fatalf("label write during another replica's cooldown: err = %v, want PRLabelCooldownError", err)
 	}
-	if d := bridgegithub.RateLimitCooldown(err); d < 9*time.Minute {
+	if d := forge.RateLimitCooldown(err); d < 9*time.Minute {
 		t.Errorf("cooldown error backs off %s, want about the 10m left until GitHub's reset", d)
 	}
 	if n := calls.Load(); n != 0 {
@@ -266,8 +266,8 @@ func TestSetPRLabels_CooldownStoredBeforeTheLockIsReleased(t *testing.T) {
 		_ = json.NewEncoder(w).Encode(map[string]any{"message": "API rate limit exceeded"})
 	})
 	var log []string
-	c := newCommenterWithOptions(t, limited, bridgegithub.Options{Cache: orderCache{Cache: fetchcache.NewLRU(64), log: &log}})
-	if err := c.SetPRLabels(context.Background(), "owner", "repo", 42, "h1", bridgegithub.OutcomeFailure); bridgegithub.RateLimitCooldown(err) == 0 {
+	c := newCommenterWithOptions(t, limited, forge.Options{Cache: orderCache{Cache: fetchcache.NewLRU(64), log: &log}})
+	if err := c.SetPRLabels(context.Background(), "owner", "repo", 42, "h1", forge.OutcomeFailure); forge.RateLimitCooldown(err) == 0 {
 		t.Fatalf("rate-limited label write: err = %v, want a rate-limit error", err)
 	}
 	if strings.Join(log, ",") != "cooldown,release" {
@@ -286,9 +286,9 @@ func TestSetPRLabels_CooldownRecheckedUnderTheLock(t *testing.T) {
 	cache := orderCache{Cache: store, log: &log, onLock: func() {
 		store.Put(ctx, "pr-outcome:owner/repo/42:cooldown", []byte(time.Now().Add(5*time.Minute).Format(time.RFC3339Nano)), 5*time.Minute)
 	}}
-	c := newCommenterWithOptions(t, labelCallMux(&calls, nil), bridgegithub.Options{Cache: cache})
-	err := c.SetPRLabels(ctx, "owner", "repo", 42, "h1", bridgegithub.OutcomeSuccess)
-	if !errors.As(err, new(*bridgegithub.PRLabelCooldownError)) {
+	c := newCommenterWithOptions(t, labelCallMux(&calls, nil), forge.Options{Cache: cache})
+	err := c.SetPRLabels(ctx, "owner", "repo", 42, "h1", forge.OutcomeSuccess)
+	if !errors.As(err, new(*forge.PRLabelCooldownError)) {
 		t.Fatalf("err = %v, want PRLabelCooldownError from the check under the lock", err)
 	}
 	if n := calls.Load(); n != 0 {
@@ -311,12 +311,12 @@ func (lockErrCache) TryLock(context.Context, string, time.Duration) (func(), boo
 func TestSetPRLabels_LockBackendErrorWritesNoLabels(t *testing.T) {
 	var calls atomic.Int32
 	store := fetchcache.NewLRU(64)
-	c := newCommenterWithOptions(t, labelCallMux(&calls, nil), bridgegithub.Options{Cache: lockErrCache{store}})
-	err := c.SetPRLabels(context.Background(), "owner", "repo", 42, "h1", bridgegithub.OutcomeFailure)
+	c := newCommenterWithOptions(t, labelCallMux(&calls, nil), forge.Options{Cache: lockErrCache{store}})
+	err := c.SetPRLabels(context.Background(), "owner", "repo", 42, "h1", forge.OutcomeFailure)
 	if err == nil {
 		t.Fatal("SetPRLabels with a failing lock backend returned nil; want an error so the event retries")
 	}
-	if errors.Is(err, bridgegithub.ErrPRLabelsLocked) {
+	if errors.Is(err, forge.ErrPRLabelsLocked) {
 		t.Errorf("err = %v; a backend failure must not read as a lock held by another replica", err)
 	}
 	if n := calls.Load(); n != 0 {
@@ -334,8 +334,8 @@ func TestSetPRLabels_BackendDownWritesNoLabels(t *testing.T) {
 	mr, replicaA, _ := labelReplicas(t)
 	mr.SetError("ERR boom")
 	var calls atomic.Int32
-	c := newCommenterWithOptions(t, labelCallMux(&calls, nil), bridgegithub.Options{Cache: replicaA})
-	if err := c.SetPRLabels(context.Background(), "owner", "repo", 42, "h1", bridgegithub.OutcomeFailure); err == nil {
+	c := newCommenterWithOptions(t, labelCallMux(&calls, nil), forge.Options{Cache: replicaA})
+	if err := c.SetPRLabels(context.Background(), "owner", "repo", 42, "h1", forge.OutcomeFailure); err == nil {
 		t.Fatal("SetPRLabels with the backend down returned nil; want an error so the event retries")
 	}
 	if n := calls.Load(); n != 0 {

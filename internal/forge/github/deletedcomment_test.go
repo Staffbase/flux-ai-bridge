@@ -24,7 +24,7 @@ import (
 	"testing"
 
 	"github.com/staffbase/flux-ai-bridge/internal/fetchcache"
-	bridgegithub "github.com/staffbase/flux-ai-bridge/internal/github"
+	"github.com/staffbase/flux-ai-bridge/internal/forge"
 )
 
 // deletedCommentPR is a fake GitHub PR #42 whose bridge comment can be
@@ -40,7 +40,7 @@ type deletedCommentPR struct {
 	getStatus int
 }
 
-func newDeletedCommentPR(t *testing.T) (*deletedCommentPR, *bridgegithub.Commenter) {
+func newDeletedCommentPR(t *testing.T) (*deletedCommentPR, *forge.Commenter) {
 	t.Helper()
 	pr := &deletedCommentPR{nextID: 100, live: map[int64]string{}}
 	mux := http.NewServeMux()
@@ -95,7 +95,7 @@ func newDeletedCommentPR(t *testing.T) (*deletedCommentPR, *bridgegithub.Comment
 			w.WriteHeader(http.StatusNoContent)
 		}
 	})
-	return pr, newCommenterWithOptions(t, mux, bridgegithub.Options{Cache: fetchcache.NewLRU(64)})
+	return pr, newCommenterWithOptions(t, mux, forge.Options{Cache: fetchcache.NewLRU(64)})
 }
 
 // deleteAll removes every comment, as a person deleting the bridge's comment
@@ -114,7 +114,7 @@ func (pr *deletedCommentPR) counts() (created, gets int) {
 	return pr.created, pr.gets
 }
 
-func postFirst(t *testing.T, c *bridgegithub.Commenter) {
+func postFirst(t *testing.T, c *forge.Commenter) {
 	t.Helper()
 	if err := c.PostOrUpdateCommentKeyed(context.Background(), "owner", "repo", "flux-system", "podinfo", 42, "❌ failing", "state A"); err != nil {
 		t.Fatalf("first post: %v", err)
