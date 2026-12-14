@@ -341,6 +341,9 @@ func (p *Processor) fetchFailureContext(ctx context.Context, event eventv1.Event
 	if p.cfg.FailureFetchEvents {
 		for _, ns := range namespaces {
 			body, err := p.mcp.ListKubernetesResources(ctx, "v1", "Event", ns)
+			if isNoResourcesFound(err) {
+				continue // no Events in this namespace: nothing to add
+			}
 			if err != nil {
 				p.logger.Warn("failure context: events fetch failed via MCP",
 					"namespace", ns, "tool", "get_kubernetes_resources", "kind", "Event", "error", err.Error())
@@ -914,6 +917,9 @@ func (p *Processor) sweepFailingPods(ctx context.Context, namespaces []string, l
 			break
 		}
 		body, err := p.mcp.ListKubernetesResources(ctx, "v1", "Pod", ns)
+		if isNoResourcesFound(err) {
+			continue // no pods in this namespace: none failing
+		}
 		if err != nil {
 			// MCP genuinely failed to list pods in this namespace — surfacing
 			// as WARN (not Debug) so operators can correlate missing

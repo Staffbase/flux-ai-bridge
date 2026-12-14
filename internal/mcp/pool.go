@@ -250,9 +250,9 @@ func sessionBroken(err error) bool {
 }
 
 // GetKubernetesResource fetches a single Kubernetes resource by GVK + name +
-// namespace via MCP. Namespace empty = cluster-scoped resource. The MCP tool
-// returns YAML (with a trailing free-text "tip" section that callers strip
-// via stripMCPTip in the processor).
+// namespace via MCP. Namespace empty = cluster-scoped resource. Returns the
+// resource's YAML with the tool's trailing free-text "tip" stripped, or an
+// error containing "No resources found" when nothing matches.
 //
 // This is the single way the bridge reads cluster state — controller-runtime
 // client.Get was removed in favour of "all cluster reads go through MCP" so
@@ -272,7 +272,8 @@ func (p *Pool) GetKubernetesResource(ctx context.Context, apiVersion, kind, name
 
 // ListKubernetesResources lists every resource of the given GVK in a
 // namespace (or cluster-wide when namespace is empty). Returns YAML with a
-// "---" separator between items, per the MCP tool's contract. Callers parse
+// "---" separator between items, per the MCP tool's contract, or an error
+// containing "No resources found" when there are none. Callers parse
 // the YAML stream and filter client-side — the MCP tool does not accept a
 // labelSelector argument today.
 func (p *Pool) ListKubernetesResources(ctx context.Context, apiVersion, kind, namespace string) ([]byte, error) {
@@ -294,6 +295,8 @@ const noResourcesFound = "No resources found"
 // answers an empty match with the plain-text result "No resources found",
 // which is not YAML. Callers already treat that message as "nothing there"
 // when it arrives as a tool error, so it is returned in that error form.
+// (GetKubernetesEvents turns its "No events found" into an empty result
+// instead: its callers have no error form to match.)
 func (p *Pool) callResourcesTool(ctx context.Context, args map[string]any) ([]byte, error) {
 	const tool = "get_kubernetes_resources"
 	text, err := p.callTextTool(ctx, tool, args)
@@ -302,7 +305,7 @@ func (p *Pool) callResourcesTool(ctx context.Context, args map[string]any) ([]by
 	}
 	body := stripMCPTip([]byte(text))
 	if strings.TrimSpace(string(body)) == noResourcesFound {
-		return nil, fmt.Errorf("mcp tool %s returned error: %s", tool, noResourcesFound)
+		return nil, toolError(tool, noResourcesFound)
 	}
 	return body, nil
 }
@@ -715,7 +718,7 @@ func (p *Pool) callTextToolOnce(ctx context.Context, name string, args map[strin
 		// callers need to diagnose ("pod has no running container",
 		// "permission denied", etc.).
 		if msg := errorMessage(result.Content); msg != "" {
-			return "", false, fmt.Errorf("mcp tool %s returned error: %s", name, msg)
+			return "", false, toolError(name, msg)
 		}
 		return "", false, fmt.Errorf("mcp tool %s returned error (no detail)", name)
 	}
@@ -727,6 +730,13 @@ func (p *Pool) callTextToolOnce(ctx context.Context, name string, args map[strin
 		return "", false, fmt.Errorf("mcp tool %s returned unsupported content %T", name, result.Content[0])
 	}
 	return text.Text, false, nil
+}
+
+// toolError is the error for a tool that reported msg as its error. Callers
+// match some messages in it (e.g. "No resources found"), so every tool error
+// uses this one form.
+func toolError(name, msg string) error {
+	return fmt.Errorf("mcp tool %s returned error: %s", name, msg)
 }
 
 // errorMessage extracts the human-readable text from an MCP error response.
