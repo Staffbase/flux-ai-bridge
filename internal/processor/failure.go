@@ -341,6 +341,9 @@ func (p *Processor) fetchFailureContext(ctx context.Context, event eventv1.Event
 	if p.cfg.FailureFetchEvents {
 		for _, ns := range namespaces {
 			body, err := p.mcp.ListKubernetesResources(ctx, "v1", "Event", ns)
+			if isNoResourcesFound(err) {
+				continue // no Events in this namespace: nothing to add
+			}
 			if err != nil {
 				p.logger.Warn("failure context: events fetch failed via MCP",
 					"namespace", ns, "tool", "get_kubernetes_resources", "kind", "Event", "error", err.Error())
@@ -914,6 +917,9 @@ func (p *Processor) sweepFailingPods(ctx context.Context, namespaces []string, l
 			break
 		}
 		body, err := p.mcp.ListKubernetesResources(ctx, "v1", "Pod", ns)
+		if isNoResourcesFound(err) {
+			continue // no pods in this namespace: none failing
+		}
 		if err != nil {
 			// MCP genuinely failed to list pods in this namespace — surfacing
 			// as WARN (not Debug) so operators can correlate missing
@@ -1241,9 +1247,10 @@ func (p *Processor) scanPodStatuses(ctx context.Context, namespaces []string, rs
 		if err != nil {
 			if isNoResourcesFound(err) {
 				// Definitive empty: the namespace has zero pods.
-				// flux-operator-mcp signals this as a tool error rather than
-				// an empty list, so treat it as a successful "no pods" answer
-				// rather than a fetch failure — `scanned` stays true.
+				// The MCP pool returns flux-operator-mcp's "No resources
+				// found" as an error rather than an empty list, so treat it
+				// as a successful "no pods" answer rather than a fetch
+				// failure — `scanned` stays true.
 				p.logger.Debug("pod kstatus snapshot: namespace has no pods", "namespace", ns)
 				continue
 			}
@@ -1778,8 +1785,9 @@ func (c *podChanges) record(t time.Time, what string) {
 }
 
 // isNoResourcesFound reports whether err is flux-operator-mcp's "No resources
-// found" signal — which it returns as a tool error (not an empty list) when a
-// namespace contains zero objects of the requested kind. The bridge treats
+// found" signal, which the MCP pool returns as an error (not an empty list)
+// when a namespace contains zero objects of the requested kind, whether the
+// tool sent it as a tool error or as a plain-text result. The bridge treats
 // this as a definitive empty result rather than a fetch failure, so the
 // Workload Status section can say "no pods running" instead of being omitted.
 func isNoResourcesFound(err error) bool {

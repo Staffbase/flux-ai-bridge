@@ -19,6 +19,7 @@ import (
 	"encoding/json"
 	"net/http"
 	"net/http/httptest"
+	"strings"
 	"testing"
 	"time"
 
@@ -177,6 +178,32 @@ func TestGetKubernetesEvents_NoneFound(t *testing.T) {
 	}
 	if truncated {
 		t.Errorf("truncated = true, want false")
+	}
+}
+
+// flux-operator-mcp answers an empty match with the plain-text result
+// "No resources found" (not a tool error). Callers already treat the error
+// form of that message as "nothing there", so the pool must return it as an
+// error too, never as a body to parse as YAML.
+func TestKubernetesResources_NoneFoundAsText(t *testing.T) {
+	c := newTestPool(t, map[string]string{
+		"get_kubernetes_resources": "No resources found",
+	})
+	ctx := context.Background()
+	calls := map[string]func() ([]byte, error){
+		"list": func() ([]byte, error) { return c.ListKubernetesResources(ctx, "v1", "Pod", "apps") },
+		"get":  func() ([]byte, error) { return c.GetKubernetesResource(ctx, "v1", "Pod", "web", "apps") },
+	}
+	for name, call := range calls {
+		t.Run(name, func(t *testing.T) {
+			body, err := call()
+			if err == nil || !strings.Contains(err.Error(), "No resources found") {
+				t.Fatalf("err = %v, want an error containing %q", err, "No resources found")
+			}
+			if body != nil {
+				t.Errorf("body = %q, want nil", body)
+			}
+		})
 	}
 }
 
