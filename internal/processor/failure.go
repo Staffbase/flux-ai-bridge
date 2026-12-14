@@ -1241,9 +1241,10 @@ func (p *Processor) scanPodStatuses(ctx context.Context, namespaces []string, rs
 		if err != nil {
 			if isNoResourcesFound(err) {
 				// Definitive empty: the namespace has zero pods.
-				// flux-operator-mcp signals this as a tool error rather than
-				// an empty list, so treat it as a successful "no pods" answer
-				// rather than a fetch failure — `scanned` stays true.
+				// The MCP pool returns flux-operator-mcp's "No resources
+				// found" as an error rather than an empty list, so treat it
+				// as a successful "no pods" answer rather than a fetch
+				// failure — `scanned` stays true.
 				p.logger.Debug("pod kstatus snapshot: namespace has no pods", "namespace", ns)
 				continue
 			}
@@ -1778,8 +1779,9 @@ func (c *podChanges) record(t time.Time, what string) {
 }
 
 // isNoResourcesFound reports whether err is flux-operator-mcp's "No resources
-// found" signal — which it returns as a tool error (not an empty list) when a
-// namespace contains zero objects of the requested kind. The bridge treats
+// found" signal, which the MCP pool returns as an error (not an empty list)
+// when a namespace contains zero objects of the requested kind, whether the
+// tool sent it as a tool error or as a plain-text result. The bridge treats
 // this as a definitive empty result rather than a fetch failure, so the
 // Workload Status section can say "no pods running" instead of being omitted.
 func isNoResourcesFound(err error) bool {

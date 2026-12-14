@@ -267,11 +267,7 @@ func (p *Pool) GetKubernetesResource(ctx context.Context, apiVersion, kind, name
 	if namespace != "" {
 		args["namespace"] = namespace
 	}
-	text, err := p.callTextTool(ctx, "get_kubernetes_resources", args)
-	if err != nil {
-		return nil, err
-	}
-	return stripMCPTip([]byte(text)), nil
+	return p.callResourcesTool(ctx, args)
 }
 
 // ListKubernetesResources lists every resource of the given GVK in a
@@ -287,11 +283,28 @@ func (p *Pool) ListKubernetesResources(ctx context.Context, apiVersion, kind, na
 	if namespace != "" {
 		args["namespace"] = namespace
 	}
-	text, err := p.callTextTool(ctx, "get_kubernetes_resources", args)
+	return p.callResourcesTool(ctx, args)
+}
+
+// noResourcesFound is the plain-text result flux-operator-mcp's
+// get_kubernetes_resources returns when nothing matches.
+const noResourcesFound = "No resources found"
+
+// callResourcesTool calls get_kubernetes_resources and strips the tip. The tool
+// answers an empty match with the plain-text result "No resources found",
+// which is not YAML. Callers already treat that message as "nothing there"
+// when it arrives as a tool error, so it is returned in that error form.
+func (p *Pool) callResourcesTool(ctx context.Context, args map[string]any) ([]byte, error) {
+	const tool = "get_kubernetes_resources"
+	text, err := p.callTextTool(ctx, tool, args)
 	if err != nil {
 		return nil, err
 	}
-	return stripMCPTip([]byte(text)), nil
+	body := stripMCPTip([]byte(text))
+	if strings.TrimSpace(string(body)) == noResourcesFound {
+		return nil, fmt.Errorf("mcp tool %s returned error: %s", tool, noResourcesFound)
+	}
+	return body, nil
 }
 
 // stripMCPTip removes the trailing free-text "tip" section that
