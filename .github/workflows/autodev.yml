@@ -64,7 +64,7 @@ jobs:
           done
 
       - name: Autodev
-        uses: Staffbase/autodev-action@4d7207fa767390412b2febe6de0e9f4bc0e9c776 # v2.12.0
+        uses: Staffbase/autodev-action@5f32a9445ca37b349a38726200124fe9b18d7cbc # v2.12.1
         with:
           token: ${{ secrets.GITHUB_TOKEN }}
           labels: true
