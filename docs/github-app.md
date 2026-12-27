@@ -26,7 +26,7 @@ Fill in:
 | Field | Value |
 |---|---|
 | GitHub App name | `flux-ai-bridge` (must be unique across GitHub) |
-| Homepage URL | https://github.com/`<your>`/flux-ai-bridge |
+| Homepage URL | https://github.com/`<org>`/`<gitops-repo>` (the GitOps repository whose PRs the bridge comments on) |
 | **Webhook → Active** | **Uncheck** (the bridge does not receive GitHub webhooks) |
 | Webhook URL | leave empty |
 
@@ -36,10 +36,15 @@ Set **only** these — the bridge requests no more:
 
 | Permission | Access |
 |---|---|
-| **Pull requests** | **Read-only** (find the PRs behind a commit, list their changed files) |
-| **Issues** | **Read and write** (PR comments and labels are issue comments/labels on GitHub) |
+| **Pull requests** | **Read and write** (find the PRs behind a commit, list their changed files, and post comments and labels on them) |
+| **Issues** | **Read and write** (PR comments and labels go through GitHub's issue comment and label endpoints) |
 | **Contents** | **Read-only** (read commits and compare them with the default branch for the merge-parent walk, and the changed files to see which resources they declare) |
 | Metadata | Read-only (mandatory, auto-granted) |
+
+GitHub checks **Pull requests: write** for a comment or label on a pull
+request, even though the call goes to an issue endpoint. An App with only
+**Issues: write** reads PRs fine but gets `403 Resource not accessible by
+integration` on every comment and label.
 
 Nothing is written to the repository itself — Contents is read-only. Without
 it, PR lookups on a **private** repository fail on the commit and file reads,
@@ -206,7 +211,9 @@ refuses to start rather than running in an undefined state.
 
 ### `403 Resource not accessible by integration` on comment posts
 
-The App is installed but doesn't have **Issues: Write** on the target repo.
+The App is installed but doesn't have **Pull requests: Read and write** and
+**Issues: Read and write** on the target repo. The response header
+`X-Accepted-GitHub-Permissions` names the permissions GitHub expects.
 Re-check the App's permission set; if you adjusted permissions after
 install, the org admin has to **accept the new permissions** in the
 installation settings.

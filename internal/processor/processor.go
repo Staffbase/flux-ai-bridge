@@ -1298,8 +1298,8 @@ func (p *Processor) scopeOutcomeTTL() time.Duration {
 // returned; it never fails the pipeline, whose comment work already succeeded,
 // but deliver releases the PR's admission mark so a later event retries the
 // label (the comment is current by then, so only the label is redone).
-// Sustained failures (revoked token, repo without Issues permission) are
-// visible in the logs.
+// Sustained failures (revoked token, App without Pull requests or Issues
+// write) are visible in the logs.
 //
 // The label reflects the AGGREGATE across every Kustomization attributed to the
 // PR, not just this one: a PR can touch several Kustomizations (separate events,

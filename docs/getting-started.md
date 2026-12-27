@@ -202,7 +202,7 @@ With an LLM configured (`provider=claude` or `openai-compatible`), the LLM's nar
 1. Check bridge logs: `kubectl -n flux-system logs -l app.kubernetes.io/name=flux-ai-bridge`
 2. Verify the Flux Alert is healthy: `kubectl -n flux-system get alert flux-ai-bridge`
 3. Verify the Flux Provider is healthy: `kubectl -n flux-system get provider flux-ai-bridge`
-4. Confirm the GitHub App is installed on the target repo and has **Pull requests: Read**, **Issues: Read and write** and **Contents: Read** — see [docs/github-app.md](github-app.md).
+4. Confirm the GitHub App is installed on the target repo and has **Pull requests: Read and write**, **Issues: Read and write** and **Contents: Read** — see [docs/github-app.md](github-app.md).
 5. If `GITHUB_REPO` is not set, check that the Kustomization's GitRepository has a valid `spec.url`.
 
 ### bridge pod is CrashLoopBackOff
