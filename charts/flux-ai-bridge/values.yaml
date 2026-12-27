@@ -362,8 +362,8 @@ config:
     # Outcome-driven PR labels — a merge gate can key on them. Reconciled on
     # every PR the bridge processes, independent of whether a comment was posted
     # (so `comments.onSuccess: false` + `labels.enabled: true` labels healthy PRs
-    # without commenting). Requires GitHub App `Issues: Read & Write` — the same
-    # permission comments already need.
+    # without commenting). Requires GitHub App `Pull requests: Read & Write` and
+    # `Issues: Read & Write` — the same permissions comments already need.
     #
     # Multi-Kustomization PRs: the label reflects the AGGREGATE across every
     # Kustomization attributed to the PR —

@@ -154,9 +154,9 @@ const (
 // treats label failures as non-fatal — the comment has already been
 // posted at that point, so a label hiccup shouldn't tank the pipeline.
 //
-// Permissions: requires GitHub App `Issues: Read & Write` (PRs are
-// issues for the label API). This is the same permission the comment
-// surface already needs.
+// Permissions: requires GitHub App `Pull requests: Read & Write` and
+// `Issues: Read & Write` (the label API treats PRs as issues, but GitHub
+// checks the pull request permission). The comment surface needs the same.
 func (c *Commenter) SetPRLabels(ctx context.Context, owner, repo string, prNumber int, headSHA string, outcome Outcome) (err error) {
 	mu := c.lockForPRLabels(owner, repo, prNumber)
 	mu.Lock()

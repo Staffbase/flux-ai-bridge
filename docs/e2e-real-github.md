@@ -110,9 +110,9 @@ Create a new App at [github.com/settings/apps/new](https://github.com/settings/a
 |---|---|
 | Homepage URL | (any — `https://github.com/${GITHUB_USER}` is fine) |
 | Webhook | unchecked (not used) |
-| **Repository permissions** | **Pull requests: Read**, **Issues: Read and write**, **Contents: Read**, **Metadata: Read (auto)** |
+| **Repository permissions** | **Pull requests: Read and write**, **Issues: Read and write**, **Contents: Read**, **Metadata: Read (auto)** |
 
-`Issues: Read and write` is what lets the App post PR comments (PR comments are issue comments on GitHub). `Contents: Read` is what the bridge needs to read commits and changed files on a private repository (see [github-app.md](github-app.md)); it also lets source-controller clone the sandbox repo with the same App credentials.
+`Pull requests: Read and write` and `Issues: Read and write` are what let the App post PR comments and labels (they go through the issue endpoints, but on a pull request GitHub checks `Pull requests: write`). `Contents: Read` is what the bridge needs to read commits and changed files on a private repository (see [github-app.md](github-app.md)); it also lets source-controller clone the sandbox repo with the same App credentials.
 
 After creating it: generate a private key (downloads a `.pem`), then install the App on your sandbox repo and note the **Installation ID** (URL ends with `/installations/<NUMBER>`).
 
@@ -223,7 +223,7 @@ gets deployed and the bridge is re-rendered to point at it instead of
 ### "bridge did not post a comment within 90s"
 
 - Check the bridge logs: `kubectl --context kind-flux-ai-bridge-e2e -n flux-system logs deploy/flux-ai-bridge --tail=50`. Look for `process event failed`.
-- A `403` from GitHub is almost always a scope issue. Confirm the App installation covers the sandbox repo AND the App permissions include **Pull requests: Read**, **Issues: Read and write**, and **Contents: Read**.
+- A `403` from GitHub is almost always a scope issue. Confirm the App installation covers the sandbox repo AND the App permissions include **Pull requests: Read and write**, **Issues: Read and write**, and **Contents: Read**.
 - A `404` on the commit-to-PR lookup means the SHA is not on an open PR. Re-check `GITHUB_PR_SHA` with `gh pr view`.
 
 ### Comment shows up but with the mock LLM text
