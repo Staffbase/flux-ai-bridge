@@ -38,13 +38,13 @@ Set **only** these — the bridge requests no more:
 |---|---|
 | **Pull requests** | **Read and write** (find the PRs behind a commit, list their changed files, and post comments and labels on them) |
 | **Issues** | **Read and write** (PR comments and labels go through GitHub's issue comment and label endpoints) |
+| **Contents** | **Read-only** (read commits and compare them with the default branch for the merge-parent walk, and the changed files to see which resources they declare) |
+| Metadata | Read-only (mandatory, auto-granted) |
 
 GitHub checks **Pull requests: write** for a comment or label on a pull
 request, even though the call goes to an issue endpoint. An App with only
 **Issues: write** reads PRs fine but gets `403 Resource not accessible by
 integration` on every comment and label.
-| **Contents** | **Read-only** (read commits and compare them with the default branch for the merge-parent walk, and the changed files to see which resources they declare) |
-| Metadata | Read-only (mandatory, auto-granted) |
 
 Nothing is written to the repository itself — Contents is read-only. Without
 it, PR lookups on a **private** repository fail on the commit and file reads,
