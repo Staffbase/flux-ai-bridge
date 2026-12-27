@@ -28,7 +28,7 @@ MOCK_APP_KEY := $(REPO_ROOT)/e2e/fixtures/mock-app-key.pem
 # Flux Operator chart that `make flux-install` (e2e-up, ct-install) installs.
 # Pinned so a new release can't change CI on its own; keep it in step with the
 # flux-operator-mcp sub-chart version in charts/flux-ai-bridge/Chart.yaml.
-FLUX_OPERATOR_VERSION ?= 0.63.1
+FLUX_OPERATOR_VERSION ?= 0.65.0
 
 # `make ct-install`: an existing kind cluster, the namespace ct installs every
 # release into, and the Git source of the podinfo Kustomization the chart's
